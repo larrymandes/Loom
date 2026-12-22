@@ -1,0 +1,76 @@
+name: Chart zoom on Linux, Windows and macOS
+on:
+  push:
+    branches: [verify-chart-zoom]
+permissions:
+  contents: read
+  actions: read
+jobs:
+  desktop:
+    if: github.repository == 'larrymandes/Loom' && github.event.repository.private == false
+    runs-on: ubuntu-24.04
+    timeout-minutes: 14
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y libfontconfig-dev libwayland-dev libx11-xcb-dev libxcb-randr0-dev libxcb-xfixes0-dev libxkbcommon-dev libxkbcommon-x11-dev mesa-vulkan-drivers xvfb
+          curl --fail --silent --show-error --location --compressed https://www.swift.org/keys/all-keys.asc | gpg --batch --import -
+      - uses: swift-actions/setup-swift@364295d9c23900ce04d4e5cc708387921b4e50f9
+        with:
+          swift-version: '6.2.3'
+      - uses: actions/download-artifact@v4
+        with:
+          name: LoomDesktop-ubuntu-24.04
+          run-id: 51192919679
+          github-token: ${{ github.token }}
+          path: host
+      - name: Load the matching capture library
+        run: |
+          tar -xzf host/LoomDesktop.tar.gz -C host LoomDesktop/libloom_gpui.so
+          echo "LOOM_HOST_LIBRARY=$PWD/host/LoomDesktop" >> "$GITHUB_ENV"
+          echo "LD_LIBRARY_PATH=$PWD/host/LoomDesktop" >> "$GITHUB_ENV"
+          swift --version
+      - name: Run LoomDesktop chart interactions
+        shell: bash
+        run: |
+          xvfb-run -a swift test --package-path Devkit/desktop --filter LoomDesktopTests.ChartTests 2>&1 | tee desktop.log
+          grep -E 'testPieSliceDoesNotRequestZoomForADate.*passed' desktop.log
+  charts:
+    if: github.repository == 'larrymandes/Loom' && github.event.repository.private == false
+    runs-on: ${{ matrix.os }}
+    name: ${{ matrix.os }}
+    timeout-minutes: 32
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-24.04, windows-latest, macos-latest]
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - if: runner.os == 'macOS'
+        run: sudo xcode-select --switch /Applications/Xcode_26.2.app
+      - if: runner.os == 'Linux'
+        run: curl --fail --silent --show-error --location --compressed https://www.swift.org/keys/all-keys.asc | gpg --batch --import -
+      - uses: swift-actions/setup-swift@364295d9c23900ce04d4e5cc708387921b4e50f9
+        if: runner.os != 'Windows'
+        with:
+          swift-version: '6.2.3'
+      - uses: compnerd/gha-setup-swift@main
+        if: runner.os == 'Windows'
+        with:
+          swift-version: swift-6.2.3-release
+          swift-build: 6.2.3-RELEASE
+      - run: swift --version
+      - name: Run chart tests
+        shell: bash
+        run: |
+          flags=()
+          if [[ "$RUNNER_OS" == Windows ]]; then flags=(-Xlinker /STACK:8388608); export MSYS2_ARG_CONV_EXCL='/STACK:'; fi
+          if [[ "$RUNNER_OS" == macOS ]]; then flags=(-Xswiftc -Xfrontend -Xswiftc -disable-round-trip-debug-types); fi
+          swift test "${flags[@]}" --filter 'Chart' 2>&1 | tee tests.log
+          grep -E 'testOnlyCartesianSamplesCanRequestExternalZoom.*passed' tests.log
+
