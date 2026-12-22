@@ -13,6 +13,19 @@ final class StringsTests: XCTestCase {
         XCTAssertThrowsError(try Environment.parse(lines.joined(separator: "\r\n\"invalid\"\r\n")))
     }
 
+    func testIndentedRecordsKeepWhitespaceInsideQuotes() throws {
+        let lines = ["  // Section", "  \"Greeting\" = \" Привет \";  ", "\t\"Empty\" = \"\";\t"]
+        for ending in ["\n", "\r\n"] {
+            XCTAssertEqual(try Environment.parse(lines.joined(separator: ending)), ["Greeting": " Привет ", "Empty": ""])
+        }
+    }
+
+    func testMissingClosingQuoteDoesNotTruncateTheValue() {
+        for line in [#""Name" = "Alice;"#, #""Empty" = ";"#, #"  "Name" = "Alice;"#] {
+            XCTAssertThrowsError(try Environment.parse(line), line)
+        }
+    }
+
     func testEscapedBackslashesDoNotBecomeNewlines() throws {
         let lines = [
             #""Directory" = "C:\\new";"#,

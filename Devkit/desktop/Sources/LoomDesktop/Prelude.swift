@@ -122,9 +122,11 @@ final class Environment: LoomEnvironment {
 
     static func parse(_ text: String) throws -> [String: String] {
         var result: [String: String] = [:]
-        for line in text.split(whereSeparator: { $0 == "\n" || $0 == "\r\n" }) where line.hasPrefix("\"") {
+        for line in text.split(whereSeparator: { $0 == "\n" || $0 == "\r\n" }) {
             let body = line.trimmingCharacters(in: .whitespaces)
-            guard body.hasSuffix(";"), let pair = body.range(of: "\" = \"") else { throw Failure("bad string line: \(line)") }
+            guard body.hasPrefix("\"") else { continue }
+            let record = body.dropFirst().dropLast(2)
+            guard body.hasSuffix("\";"), let pair = record.range(of: "\" = \"") else { throw Failure("bad string line: \(line)") }
             func clean(_ s: Substring) -> String {
                 var scalars = s.unicodeScalars.makeIterator()
                 var decoded = String.UnicodeScalarView()
@@ -143,7 +145,7 @@ final class Environment: LoomEnvironment {
                 }
                 return String(decoded)
             }
-            result[clean(body[body.index(after: body.startIndex)..<pair.lowerBound])] = clean(body[pair.upperBound...].dropLast(2))
+            result[clean(record[..<pair.lowerBound])] = clean(record[pair.upperBound...])
         }
         return result
     }
