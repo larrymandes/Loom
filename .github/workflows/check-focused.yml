@@ -1,0 +1,41 @@
+name: Chart click regression
+on:
+  push:
+    branches: [verify-chart-before]
+permissions:
+  contents: read
+  actions: read
+jobs:
+  desktop:
+    if: github.repository == 'larrymandes/Loom' && github.event.repository.private == false
+    runs-on: ubuntu-24.04
+    timeout-minutes: 14
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y libfontconfig-dev libwayland-dev libx11-xcb-dev libxcb-randr0-dev libxcb-xfixes0-dev libxkbcommon-dev libxkbcommon-x11-dev mesa-vulkan-drivers xvfb
+          curl --fail --silent --show-error --location --compressed https://www.swift.org/keys/all-keys.asc | gpg --batch --import -
+      - uses: swift-actions/setup-swift@364295d9c23900ce04d4e5cc708387921b4e50f9
+        with:
+          swift-version: '6.2.3'
+      - uses: actions/download-artifact@v4
+        with:
+          name: LoomDesktop-ubuntu-24.04
+          run-id: 51192919679
+          github-token: ${{ github.token }}
+          path: host
+      - name: Load the matching capture library
+        run: |
+          tar -xzf host/LoomDesktop.tar.gz -C host LoomDesktop/libloom_gpui.so
+          echo "LOOM_HOST_LIBRARY=$PWD/host/LoomDesktop" >> "$GITHUB_ENV"
+          echo "LD_LIBRARY_PATH=$PWD/host/LoomDesktop" >> "$GITHUB_ENV"
+          swift --version
+      - name: Reproduce an unexpected zoom callback on ad58f62
+        shell: bash
+        run: |
+          if xvfb-run -a swift test --package-path Devkit/desktop --filter ChartTests.testPieSliceDoesNotRequestZoomForADate 2>&1 | tee before.log; then exit 1; fi
+          grep -E 'XCTAssertEqual failed.*zoom [0-9]+' before.log
+
