@@ -1,0 +1,71 @@
+name: Focused native and portable LoomUI checks
+on:
+  push:
+    branches: [verify-portable-1279-1282-1283]
+permissions:
+  contents: read
+
+jobs:
+  mac:
+    if: github.repository == 'larrymandes/Loom' && github.event.repository.private == false
+    runs-on: macos-latest
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+        with:
+          persist-credentials: false
+      - name: Select upstream Xcode and XCTest
+        run: |
+          sudo xcode-select --switch /Applications/Xcode_26.2.app
+          xcodebuild -version
+      - uses: swift-actions/setup-swift@364295d9c23900ce04d4e5cc708387921b4e50f9
+        with:
+          swift-version: '6.2.3'
+      - name: Run 12 shared and 14 native XCTest cases
+        shell: bash
+        run: |
+          set -euo pipefail
+          swift --version | tee "$RUNNER_TEMP/swift-version.txt"
+          grep -Eq 'Swift version 6[.]2[.]3([^0-9]|$)' "$RUNNER_TEMP/swift-version.txt"
+          filter='DocumentEventDispatchTests|LinearGrayPixelTests|ElementInspectionTests|DocumentEventsTests|LinearGrayTests|ElementInspectionBackendTests'
+          swift test --jobs 2 -Xswiftc -Xfrontend -Xswiftc -disable-round-trip-debug-types --filter "$filter" 2>&1 | tee "$RUNNER_TEMP/focused-tests.txt"
+          grep -Eq 'Executed 26 tests, with 0 failures' "$RUNNER_TEMP/focused-tests.txt"
+
+  windows:
+    if: github.repository == 'larrymandes/Loom' && github.event.repository.private == false
+    runs-on: windows-latest
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+        with:
+          persist-credentials: false
+      - name: Install official Swift 6.2.3 and run 13 portable XCTest cases
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $url = 'https://download.swift.org/swift-6.2.3-release/windows10/swift-6.2.3-RELEASE/swift-6.2.3-RELEASE-windows10.exe'
+          $exe = Join-Path $env:RUNNER_TEMP 'swift-6.2.3.exe'
+          Invoke-WebRequest -Uri $url -OutFile $exe
+          if ((Get-FileHash $exe -Algorithm SHA256).Hash -ne '10A4D887C383BEC128F3F11B8CAAAE8FBD0D13FF10CC9844C578B6560F1F3E77') {
+            throw 'Unexpected Swift installer hash'
+          }
+          $process = Start-Process -FilePath $exe -ArgumentList '/quiet','/norestart' -Wait -PassThru
+          if ($process.ExitCode -notin 0,3010) { throw "Swift installer exited $($process.ExitCode)" }
+          $paths = @()
+          foreach ($scope in 'User','Machine') {
+            $paths += ([Environment]::GetEnvironmentVariable('Path', $scope) -split ';')
+            foreach ($item in [Environment]::GetEnvironmentVariables($scope).GetEnumerator()) {
+              if ($item.Key -match '^(SDKROOT|DEVELOPER_DIR|TOOLCHAINS|SWIFT.*)$') {
+                [Environment]::SetEnvironmentVariable($item.Key, $item.Value, 'Process')
+              }
+            }
+          }
+          $env:Path = (($paths + ($env:Path -split ';')) | Where-Object { $_ } | Select-Object -Unique) -join ';'
+          $version = swift --version
+          $version
+          if ($LASTEXITCODE -ne 0 -or ($version -join ' ') -notmatch 'Swift version 6\.2\.3\b') { throw 'Expected Swift 6.2.3' }
+          $log = Join-Path $env:RUNNER_TEMP 'focused-tests.txt'
+          $filter = 'DocumentEventDispatchTests|LinearGrayPixelTests|ElementInspectionTests'
+          swift test --jobs 2 -Xlinker /STACK:8388608 --filter $filter 2>&1 | Tee-Object -FilePath $log
+          if ($LASTEXITCODE -ne 0) { throw "swift test exited $LASTEXITCODE" }
+          if (-not (Select-String -Quiet -Path $log -Pattern 'Executed 13 tests, with 0 failures')) { throw 'Expected 13 passing XCTest cases' }

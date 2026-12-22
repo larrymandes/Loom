@@ -1,18 +1,30 @@
-import AppKit
+import Foundation
 import LoomCore
 
-extension LoomView {
-    @_spi(LoomTools) public func agentProbe(element: String?, question: String?, tokens: Int) -> [Value] {
-        agentTree(limit: 400, details: true, element: element, question: question, tokens: tokens).compactMap { row in
-            var fields = row
-            if let frame = row["frame"] as? [Int] {
-                for (key, number) in zip(["x", "y", "width", "height"], frame) { fields[key] = number }
-            }
-            guard let data = try? JSONSerialization.data(withJSONObject: fields) else { return nil }
-            return LoomJSON.decodeUTF8(data, maxBytes: 192000, maxNodes: 4096, maxDepth: 12)
-        }
-    }
+@MainActor
+protocol ElementInspectionHost: AnyObject {
+    var runtime: LoomRuntime { get }
+    var bounds: CGRect { get }
+    var activeElement: Element? { get }
+    var pressed: Element? { get }
+    var hovered: Element? { get }
+    func drawnFrameInRoot(_ element: Element) -> CGRect
+    func inspectionColor(_ ref: ColorRef) -> [CGFloat]?
+    func inspectionText(_ style: Style, fitting width: CGFloat?) -> (font: String, fullWidth: CGFloat?, lines: Int)
+}
 
+func inspectionValues(_ rows: [[String: Any]]) -> [Value] {
+    rows.compactMap { row in
+        var fields = row
+        if let frame = row["frame"] as? [Int] {
+            for (key, number) in zip(["x", "y", "width", "height"], frame) { fields[key] = number }
+        }
+        guard let data = try? JSONSerialization.data(withJSONObject: fields) else { return nil }
+        return LoomJSON.decodeUTF8(data, maxBytes: 192000, maxNodes: 4096, maxDepth: 12)
+    }
+}
+
+extension ElementInspectionHost {
     func inspect(_ e: Element, frame: CGRect, path: String, question: String?, item: inout [String: Any]) {
         let s = e.style.snapshot
         let q = question?.lowercased() ?? ""
@@ -88,7 +100,7 @@ extension LoomView {
         }
         var style = [String: Any]()
         func ink(_ key: String, _ ref: ColorRef?) {
-            guard let ref, let rgb = theme.color(ref, default: "text").converted(to: LoomRasterSpace.sRGB, intent: .defaultIntent, options: nil)?.components else { return }
+            guard let ref, let rgb = inspectionColor(ref) else { return }
             style[key] = "#" + rgb.map { String(format: "%02X", Int((min(1, max(0, $0)) * 255).rounded())) }.joined()
             style[key + "From"] = String(describing: ref)
         }
@@ -102,17 +114,13 @@ extension LoomView {
             if s.cornerRadius != 0 { style["cornerRadius"] = s.cornerRadius }
         }
         if !color, e.kind == .text, item["secure"] == nil, !s.text.isEmpty {
-            let font = theme.font(s.font)
-            style["font"] = "\(font.fontName) \(font.pointSize)"
-            style["fontFrom"] = s.font.style ?? (s.fontSet ? ".font" : "default")
             let available = max(0, e.frame.width - s.padding.horizontal)
-            if let full = LoomTextMeasure.shape(s.text, font: font, kern: s.kerning, maxWidth: 1_000_000, lineLimit: nil) {
-                var truncated = false
-                if s.lineLimit > 0 {
-                    let lines = LoomTextMeasure.shape(s.text, font: font, kern: s.kerning, maxWidth: max(1, available), lineLimit: nil)?.lines.count ?? 0
-                    truncated = lines > s.lineLimit || (s.lineLimit == 1 && full.width > available + 0.5)
-                }
-                item["measurement"] = ["fullWidth": full.width, "availableWidth": available, "lines": s.lineLimit, "truncated": truncated] as [String: Any]
+            let metrics = inspectionText(s, fitting: s.lineLimit > 0 ? max(1, available) : nil)
+            style["font"] = metrics.font
+            style["fontFrom"] = s.font.style ?? (s.fontSet ? ".font" : "default")
+            if let full = metrics.fullWidth {
+                let truncated = s.lineLimit > 0 && (metrics.lines > s.lineLimit || (s.lineLimit == 1 && full > available + 0.5))
+                item["measurement"] = ["fullWidth": full, "availableWidth": available, "lines": s.lineLimit, "truncated": truncated] as [String: Any]
             }
         }
         if let question, !question.isEmpty {

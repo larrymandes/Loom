@@ -1,5 +1,9 @@
-import AppKit
+import Foundation
 import LoomCore
+
+protocol LoomLinearGraySource {
+    func mappingPremultipliedBGRA(_ convert: (inout [UInt8], Int, Int, Int) -> Bool) -> LoomPixelImage
+}
 
 enum LoomLinearGray {
     private static let linear: [Float] = (0 ..< 256).map { decode(Float($0) / 255) }
@@ -7,16 +11,16 @@ enum LoomLinearGray {
     static func decode(_ v: Float) -> Float { v <= 0.04045 ? v / 12.92 : powf((v + 0.055) / 1.055, 2.4) }
     static func encode(_ v: Float) -> Float { v <= 0.0031308 ? v * 12.92 : 1.055 * powf(v, 1 / 2.4) - 0.055 }
 
-    static func image(_ image: CGImage) -> CGImage {
-        guard let bitmap = LoomBitmap(width: image.width, height: image.height, space: LoomRasterSpace.sRGB) else { return image }
-        bitmap.context.draw(image, in: CGRect(x: 0, y: 0, width: image.width, height: image.height))
-        guard let drawn = bitmap.makeImage(), let source = drawn.dataProvider?.data else { return image }
-        var bytes = [UInt8](source as Data)
-        let row = drawn.bytesPerRow
-        guard bytes.count >= row * (drawn.height - 1) + drawn.width * 4 else { return image }
+    static func image(_ source: some LoomLinearGraySource) -> LoomPixelImage {
+        source.mappingPremultipliedBGRA(convert)
+    }
+
+    static func convert(_ bytes: inout [UInt8], width: Int, height: Int, row: Int) -> Bool {
+        guard width > 0, height > 0, width <= row / 4, width <= bytes.count / 4,
+              height - 1 <= (bytes.count - width * 4) / row else { return false }
         var last: (b: UInt8, g: UInt8, r: UInt8, a: UInt8, gray: UInt8) = (0, 0, 0, 0, 0)
-        for y in 0 ..< drawn.height {
-            for x in 0 ..< drawn.width {
+        for y in 0 ..< height {
+            for x in 0 ..< width {
                 let i = y * row + x * 4
                 let b = bytes[i], g = bytes[i + 1], r = bytes[i + 2], a = bytes[i + 3]
                 if a == 0 || (r == g && g == b) { continue }
@@ -26,9 +30,7 @@ enum LoomLinearGray {
                 bytes[i + 2] = last.gray
             }
         }
-        guard let provider = CGDataProvider(data: Data(bytes) as CFData) else { return image }
-        return CGImage(width: drawn.width, height: drawn.height, bitsPerComponent: 8, bitsPerPixel: 32, bytesPerRow: row, space: LoomRasterSpace.sRGB,
-                       bitmapInfo: CGBitmapInfo(rawValue: LoomBitmap.bgra), provider: provider, decode: nil, shouldInterpolate: true, intent: .defaultIntent) ?? image
+        return true
     }
 
     private static func gray(_ r: UInt8, _ g: UInt8, _ b: UInt8, _ a: UInt8) -> UInt8 {
@@ -37,3 +39,13 @@ enum LoomLinearGray {
         return UInt8(max(0, min(Float(a), (encode(y) * Float(a)).rounded())))
     }
 }
+
+#if !canImport(CoreGraphics)
+extension LoomPixelImage: LoomLinearGraySource {
+    func mappingPremultipliedBGRA(_ convert: (inout [UInt8], Int, Int, Int) -> Bool) -> LoomPixelImage {
+        var bytes = pixels
+        guard convert(&bytes, width, height, bytesPerRow) else { return self }
+        return LoomPixelImage(width: width, height: height, bytesPerRow: bytesPerRow, pixels: bytes) ?? self
+    }
+}
+#endif
