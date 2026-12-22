@@ -1,0 +1,55 @@
+name: Combined LoomUI and desktop checks
+on:
+  push:
+    branches: [verify-combined-ui]
+permissions:
+  contents: read
+jobs:
+  checks:
+    if: github.repository == 'larrymandes/Loom' && github.event.repository.private == false
+    name: ${{ matrix.job }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - {job: Linux, os: ubuntu-24.04}
+          - {job: Desktop, os: ubuntu-24.04}
+          - {job: Windows, os: windows-latest}
+          - {job: Native, os: macos-latest}
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 40
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+        with:
+          persist-credentials: false
+      - if: runner.os == 'macOS'
+        run: sudo xcode-select --switch /Applications/Xcode_26.2.app
+      - if: runner.os == 'Linux'
+        run: curl --fail --silent --show-error --location --compressed https://www.swift.org/keys/all-keys.asc | gpg --batch --import -
+      - uses: swift-actions/setup-swift@364295d9c23900ce04d4e5cc708387921b4e50f9
+        if: runner.os != 'Windows'
+        with:
+          swift-version: '6.2.3'
+      - uses: compnerd/gha-setup-swift@main
+        if: runner.os == 'Windows'
+        with:
+          swift-version: swift-6.2.3-release
+          swift-build: 6.2.3-RELEASE
+      - run: swift --version
+      - name: Compile desktop including chart interactions
+        if: matrix.job == 'Desktop'
+        run: swift build --package-path Devkit/desktop --target LoomDesktop
+      - name: Run all shared test cases
+        if: matrix.job != 'Desktop'
+        shell: bash
+        run: |
+          flags=()
+          filter='LoomUIPortableTests'
+          if [[ "$RUNNER_OS" == Windows ]]; then flags=(-Xlinker /STACK:8388608); export MSYS2_ARG_CONV_EXCL='/STACK:'; fi
+          if [[ "$RUNNER_OS" == macOS ]]; then
+            flags=(-Xswiftc -Xfrontend -Xswiftc -disable-round-trip-debug-types)
+            filter="$filter|DocumentEventsTests|LinearGrayTests|ElementInspectionBackendTests|IconSetTests"
+          fi
+          swift test "${flags[@]}" --filter "$filter" 2>&1 | tee tests.log
+          grep -E 'Executed ([3-9][0-9]|[1-9][0-9]{2,}) tests, with 0 failures' tests.log
+
