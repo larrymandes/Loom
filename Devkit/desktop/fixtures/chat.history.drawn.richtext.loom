@@ -1,3 +1,0 @@
-component RtElement(e, t, o = nil) {
-    RichTextBlock(e: e, t: t, o: o)
-}

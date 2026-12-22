@@ -1,4 +1,0 @@
-component DrawnReply(reply, key, selecting, ins = 0, upd = null) {
-    let labelled = [...reply, "label": join(map(reply.text, part => part.s), ". "), "infoLabel": reply.summarize ? l10n("VoiceOver.Common.Info") : nil]
-    ReplyHeader(reply: labelled, key: key, selecting: selecting, ins: ins, upd: upd)
-}

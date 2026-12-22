@@ -1,3 +1,0 @@
-import LoomCommandLine
-
-LoomCommandLine.main()

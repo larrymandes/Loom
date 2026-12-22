@@ -1,9 +1,0 @@
-import "./chat.history.drawn.thinking.loom"
-
-component ChromeBox(x, m = null) {
-    QuoteBox(x: x, m: m)
-}
-
-component DrawnRowChrome(c, hovered = false, ins = 0, upd = null) {
-    BubbleChrome(c: c, hovered: hovered, ins: ins, upd: upd)
-}

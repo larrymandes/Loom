@@ -1,9 +1,0 @@
-state name = "Alex"
-state alerts = true
-
-VStack(spacing: 12, alignment: .leading) {
-    Text("Hello, \(name)").font(.title)
-    HStack { Text("Alerts"); Spacer(); Toggle(isOn: $alerts).accessibilityLabel("Alerts").id("alerts") }
-    Button("Save") { emit("save", name, alerts) }.id("save")
-    Spacer()
-}.padding(16).background(.groupedBackground)

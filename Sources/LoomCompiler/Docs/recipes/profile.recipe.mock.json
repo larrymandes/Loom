@@ -1,1 +1,0 @@
-{"width":400,"height":640,"scenarios":{"dark":{"theme":"dark"},"collapsed":{"actions":[{"scroll":400}]},"edit":{"actions":[{"tap":"edit"},{"type":["edit-name"," Jr"]}]},"discard":{"actions":[{"tap":"edit"},{"type":["edit-name"," Jr"]},{"tap":"edit-cancel"}]}}}

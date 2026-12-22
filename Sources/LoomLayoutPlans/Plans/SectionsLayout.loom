@@ -1,7 +1,0 @@
-state view = ["pages": []]
-
-ZStack(alignment: .topLeading) {
-    for page in view.pages key page.slot {
-        Media(page.slot).frame(width: 0, height: 0).id(page.slot)
-    }
-}.fillWidth().fillHeight().layoutDirection(.leftToRight)

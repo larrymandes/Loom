@@ -1,0 +1,49 @@
+name: Metal capability preflight (diagnostic only)
+on:
+  push:
+    branches:
+      - verify-metal-630
+permissions: {}
+jobs:
+  metal:
+    if: github.repository == 'larrymandes/Loom' && github.event.repository.fork == true && github.event.repository.private == false && github.event.deleted == false
+    runs-on: macos-15
+    timeout-minutes: 10
+    steps:
+      - name: Fetch only the public probe at this immutable workflow revision
+        shell: bash
+        run: |
+          set -euo pipefail
+          [[ "${GITHUB_SHA}" =~ ^[0-9a-f]{40}$ ]]
+          curl --proto '=https' --tlsv1.2 --fail --silent --show-error \
+            "https://raw.githubusercontent.com/${GITHUB_REPOSITORY}/${GITHUB_SHA}/tools/metal-diag/probe.m" \
+            --output "${RUNNER_TEMP}/metal-630-probe.m"
+      - name: Verify actual GPU work, CoreVideo interop and offline shader compilation
+        shell: bash
+        run: |
+          set -euo pipefail
+          cd "${RUNNER_TEMP}"
+          sw_vers -productVersion
+          uname -m
+          xcodebuild -version
+          xcrun --sdk macosx clang -O2 -Wall -Wextra -Werror -fobjc-arc \
+            metal-630-probe.m -framework Foundation -framework Metal -framework CoreVideo -o metal-630-probe
+          status=0
+          ./metal-630-probe || status=$?
+          if [[ $status == 77 ]]; then
+            echo 'NOT EXERCISED: this VM did not expose a required Metal/CoreVideo capability.' >> "${GITHUB_STEP_SUMMARY}"
+            exit 77
+          elif [[ $status != 0 ]]; then
+            echo 'FAILED: GPU work, readback or memory sampling failed; no diagnostic result.' >> "${GITHUB_STEP_SUMMARY}"
+            exit "$status"
+          fi
+          printf '%s\n' '#include <metal_stdlib>' 'using namespace metal;' \
+            'kernel void preflight(device uint *out [[buffer(0)]], uint id [[thread_position_in_grid]]) { out[id] = id; }' \
+            > metal-630-check.metal
+          if ! xcrun --sdk macosx metal -c metal-630-check.metal -o metal-630-check.air || \
+             ! xcrun --sdk macosx metallib metal-630-check.air -o metal-630-check.metallib || \
+             [[ ! -s metal-630-check.metallib ]]; then
+            echo 'PARTIAL: Metal and NV12 passed, but the offline Metal shader toolchain was not exercised; stop before the GPUI comparison.' >> "${GITHUB_STEP_SUMMARY}"
+            exit 77
+          fi
+          echo 'PREFLIGHT ONLY: GPU blit, two-plane NV12 textures, task footprint sampling, and offline shader compilation succeeded. No GPUI benchmark or memory savings measured.' >> "${GITHUB_STEP_SUMMARY}"

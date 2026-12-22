@@ -1,3 +1,0 @@
-component HostTextBlock(s, x, y, f, m = null, fade = false, ins = 0, above = false) {
-    MessageText(s: s, x: x, y: y, f: f, m: m, fade: fade, ins: ins, above: above)
-}

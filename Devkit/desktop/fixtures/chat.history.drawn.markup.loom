@@ -1,7 +1,0 @@
-component RichMarkupButton(e, t) {
-    InlineButton(e: e, t: t)
-}
-
-component RichMarkupKeyboard(buttons, titles) {
-    InlineKeyboard(buttons: buttons, titles: titles)
-}

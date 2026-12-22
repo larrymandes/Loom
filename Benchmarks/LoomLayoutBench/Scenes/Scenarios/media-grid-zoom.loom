@@ -1,8 +1,0 @@
-import "./kit.loom"
-state items = []
-state columns = 4
-ScrollView {
-    LazyGrid(columns: columns, spacing: 2) {
-        for it in items key it.id { Tile(it: it).frame(width: "100%").aspect(1).cornerRadius(columns < 9 ? 8 : 2).animation(.snappy) }
-    }
-}.fillWidth().fillHeight().background(.background).id("grid")

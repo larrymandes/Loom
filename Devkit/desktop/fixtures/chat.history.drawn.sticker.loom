@@ -1,5 +1,0 @@
-import "./chat.history.drawn.interaction.loom"
-
-component DrawnSticker(b, x, ins, hovered = false) {
-    StickerFrame(b: b, x: x, ins: ins, hovered: hovered)
-}

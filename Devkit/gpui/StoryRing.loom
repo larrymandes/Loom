@@ -1,5 +1,0 @@
-state p = 0.1
-VStack {
-    StoryRing(count: 1, unseen: 1, upload: p).frame(width: 120, height: 120).id("upload")
-    StoryRing(count: 1, unseen: 1, loading: true).frame(width: 120, height: 120)
-}

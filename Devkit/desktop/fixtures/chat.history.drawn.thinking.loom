@@ -1,3 +1,0 @@
-component ThinkElement(e, t) {
-    ThinkingText(e: e, t: t)
-}

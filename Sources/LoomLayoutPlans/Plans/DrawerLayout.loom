@@ -1,7 +1,0 @@
-state view = ["panels": []]
-
-ZStack(alignment: .topLeading) {
-    for panel in view.panels key panel {
-        Media(panel).frame(width: 0, height: 0).id(panel)
-    }
-}.fillWidth().fillHeight().layoutDirection(.leftToRight)

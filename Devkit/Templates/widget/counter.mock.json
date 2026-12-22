@@ -1,7 +1,0 @@
-{
-  "state": {"count": 0, "step": 1},
-  "scenarios": {
-    "large": {"state": {"count": 1000, "step": 100}},
-    "dark": {"theme": "dark", "state": {"count": 42}, "actions": [{"tap": "plus"}]}
-  }
-}
