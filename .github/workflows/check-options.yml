@@ -1,0 +1,41 @@
+name: Check LoomDesktop option parsing
+on:
+  push:
+    branches: [verify-replay-paths]
+permissions:
+  contents: read
+jobs:
+  options:
+    if: github.repository == 'larrymandes/Loom'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 6
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 3
+          persist-credentials: false
+          sparse-checkout: |
+            Devkit/desktop/Sources/LoomDesktop
+            Devkit/desktop/Tests/LoomDesktopTests
+      - name: Check both regressions against main and retest in Debug and Release
+        shell: bash
+        run: |
+          swift --version
+          dir="$RUNNER_TEMP/Options"
+          mkdir -p "$dir/Sources/LoomDesktop" "$dir/Tests/LoomDesktopTests"
+          cat > "$dir/Package.swift" <<'SWIFT'
+          // swift-tools-version: 5.9
+          import PackageDescription
+          let package = Package(name: "Replay", targets: [.target(name: "LoomDesktop"), .testTarget(name: "LoomDesktopTests", dependencies: ["LoomDesktop"])])
+          SWIFT
+          cp Devkit/desktop/Tests/LoomDesktopTests/Options*Tests.swift "$dir/Tests/LoomDesktopTests/"
+          src=Devkit/desktop/Sources/LoomDesktop/Options.swift
+          git show "445c38e:$src" > "$dir/Sources/LoomDesktop/Options.swift"
+          if swift test --package-path "$dir" > "$RUNNER_TEMP/before.log" 2>&1; then exit 1; fi
+          tail -45 "$RUNNER_TEMP/before.log"
+          grep 'XCTAssertThrowsError failed' "$RUNNER_TEMP/before.log"
+          grep 'testThemeFilesKeepTheirOriginalCase.*XCTAssertEqual failed' "$RUNNER_TEMP/before.log"
+          cp "$src" "$dir/Sources/LoomDesktop/Options.swift"
+          swift test --package-path "$dir"
+          swift test -c release --package-path "$dir"
+
