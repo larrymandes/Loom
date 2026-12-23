@@ -1,6 +1,13 @@
 import LoomCore
 import QuartzCore
 
+public extension LoomTiming {
+    var function: CAMediaTimingFunction {
+        let curve = LoomTimingCurve(self)
+        return CAMediaTimingFunction(controlPoints: Float(curve.x1), Float(curve.y1), Float(curve.x2), Float(curve.y2))
+    }
+}
+
 public final class LoomAnimationCompletion: NSObject, CAAnimationDelegate {
     private var completion: ((Bool) -> Void)?
 
@@ -62,7 +69,7 @@ extension LoomCurve {
         case let .bezier(x1, y1, x2, y2):
             a = CABasicAnimation(keyPath: keyPath)
             a.duration = duration
-            a.timingFunction = CAMediaTimingFunction(controlPoints: Float(x1), Float(y1), Float(x2), Float(y2))
+            a.timingFunction = LoomTiming.bezier(x1, y1, x2, y2).function
         }
         a.fromValue = from
         if let to = to { a.toValue = to }

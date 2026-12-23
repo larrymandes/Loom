@@ -45,13 +45,9 @@ public struct LoomAnimationTiming: Hashable {
         let x = t / duration
         switch kind {
         case let .timing(name):
-            switch name {
-            case "linear": return x
-            case "easeIn": return LoomAnimationTiming.bezier(0.42, 0, 1, 1, x)
-            case "easeOut": return LoomAnimationTiming.bezier(0, 0, 0.58, 1, x)
-            case "easeInOut": return LoomAnimationTiming.bezier(0.42, 0, 0.58, 1, x)
-            default: return LoomAnimationTiming.bezier(0.25, 0.1, 0.25, 1, x)
-            }
+            if name == "linear" { return x }
+            let (a, b, c, d) = Self.controlPoints(for: name)
+            return Self.bezier(a, b, c, d, x)
         case let .bezier(a, b, c, d):
             return LoomAnimationTiming.bezier(a, b, c, d, x)
         case let .spring(mass, stiffness, damping, springDuration):
@@ -64,6 +60,16 @@ public struct LoomAnimationTiming: Hashable {
                 return 1 - exp(-zeta * w0 * time) * (cos(wd * time) + zeta * w0 / wd * sin(wd * time))
             }
             return 1 - exp(-w0 * time) * (1 + w0 * time)
+        }
+    }
+
+    package static func controlPoints(for name: String) -> (Double, Double, Double, Double) {
+        switch name {
+        case "linear": return (0, 0, 1, 1)
+        case "easeIn": return (0.42, 0, 1, 1)
+        case "easeOut": return (0, 0, 0.58, 1)
+        case "easeInOut": return (0.42, 0, 0.58, 1)
+        default: return (0.25, 0.1, 0.25, 1)
         }
     }
 
