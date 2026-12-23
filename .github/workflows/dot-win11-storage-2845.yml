@@ -1,0 +1,37 @@
+name: Windows 11 native storage migration proof
+on:
+  push:
+    branches: [dot-win11-storage-2845]
+permissions:
+  contents: read
+jobs:
+  storage:
+    runs-on: windows-11-arm
+    timeout-minutes: 15
+    steps:
+      - name: Confirm native Windows 11 ARM64
+        shell: pwsh
+        run: |
+          $os = Get-CimInstance Win32_OperatingSystem
+          $os | Select-Object Caption, Version, BuildNumber, ProductType | Format-List
+          $arch = [System.Runtime.InteropServices.RuntimeInformation]::OSArchitecture
+          if ($os.ProductType -ne 1 -or [int]$os.BuildNumber -lt 22000 -or $arch -ne 'Arm64') { throw 'Unexpected runner OS or architecture' }
+      - name: Install Swift ARM64
+        uses: compnerd/gha-setup-swift@57fe462cd3c7b05ae8fcff79b00719312e305257
+        with:
+          swift-version: swift-6.2.3-release
+          swift-build: 6.2.3-RELEASE
+          build_arch: arm64
+          cache: 'false'
+      - name: Download exact synthetic fixture and run native migration tests
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $url = "https://raw.githubusercontent.com/larrymandes/Loom/$env:GITHUB_SHA/diagnostics/2845-native-storage-proof.zip"
+          $archive = Join-Path $env:RUNNER_TEMP 'storage-proof.zip'
+          $dest = Join-Path $env:RUNNER_TEMP 'storage-proof'
+          Invoke-WebRequest -Uri $url -OutFile $archive
+          if ((Get-FileHash -Algorithm SHA256 $archive).Hash.ToLowerInvariant() -ne '1e5d07e036052b36e78ebe3e8f24beb69b71b645f3597025db9da4fcadc5e99a') { throw 'Fixture checksum mismatch' }
+          Expand-Archive -LiteralPath $archive -DestinationPath $dest
+          Push-Location $dest
+          try { & ./verify.ps1 } finally { Pop-Location }
