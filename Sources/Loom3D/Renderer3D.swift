@@ -1956,12 +1956,9 @@ final class TiltShiftPass {
             targetSize = size
         }
         if levels.count > count { levels.removeLast(levels.count - count) }
-        var w = size.x, h = size.y
-        for k in 0 ..< count {
-            w = (w + 1) / 2
-            h = (h + 1) / 2
+        for (k, dimensions) in TiltShift3D.levelSizes(width: size.x, height: size.y, count: count).enumerated() {
             guard k >= levels.count else { continue }
-            let d = MTLTextureDescriptor.texture2DDescriptor(pixelFormat: .bgra8Unorm, width: w, height: h, mipmapped: false)
+            let d = MTLTextureDescriptor.texture2DDescriptor(pixelFormat: .bgra8Unorm, width: dimensions.x, height: dimensions.y, mipmapped: false)
             d.usage = [.renderTarget, .shaderRead]
             d.storageMode = .private
             guard let texture = device.makeTexture(descriptor: d) else {

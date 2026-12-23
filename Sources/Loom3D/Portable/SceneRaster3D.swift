@@ -32,6 +32,8 @@ final class SceneRaster3D {
             + frame.triangles.capacity * MemoryLayout<RasterTriangle3D>.stride + frame.bands.reduce(0) { $0 + $1.capacity * 4 }
     }
 
+    func postprocess(_ body: (inout [UInt8]) -> Bool) -> Bool { body(&pixels) }
+
     func release() {
         (frame, lanes, pixels) = (RasterFrame3D(), [], [])
     }

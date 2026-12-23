@@ -127,8 +127,9 @@ LoomDesktop on Linux and Windows has no Metal: `SceneDriver3D` runs the same sce
 - Drawn: `Mesh`, `Voxels`, `Model` and `Terrain` with the `lambert`, `unlit` and `pbr` materials, all lights, fog and the three cameras. `on tick`, `on key`, `on tap3d` and `on hover3d` run.
 - The first directional light, or the default sun, casts shadows. The 1024² map uses the same camera fit, normal offset, edge fade and four filtered comparisons as Metal. `shadows`, `shadowStrength`, `shadowAmbient`, the light's `shadow`, `.castShadow` and `.receiveShadow` apply. Linear scenes skip the map.
 - The map takes 4 MiB. Visible geometry gets the triangle budget first, then casters up to two units outside the view. If the depth pass exceeds 16 map areas of work (rows plus samples), the frame falls back to unshadowed lighting.
-- The renderer skips contact and cloud shadows, `.ascii` looks, glyph materials, grass, particles, emitters, tilt-shift and `Panel3D`. 3D physics and `g3d` functions do not run.
+- The renderer skips contact and cloud shadows, `.ascii` looks, glyph materials, grass, particles, emitters and `Panel3D`. 3D physics and `g3d` functions do not run.
 - Shader materials draw as `lambert`. Linear colour and `.gloss` fall back to ordinary `pbr` lighting. `mist`, `vignette` and `idleFps` are ignored.
+- `tiltShift` uses the same focus band and byte-colour blur pyramid as Metal for non-linear scenes. It leaves the sharp rows and alpha unchanged, runs only when the scene draws, and frees its levels when disabled or hidden. If the scene's remaining memory budget cannot fit the pyramid and bounded row buffers, the frame is left unblurred.
 - A picture is at most 2048 px on its longest side.
 
 ## Demos and tests

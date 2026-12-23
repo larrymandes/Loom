@@ -8,6 +8,8 @@ public final class SceneDriver3D {
 
     let scene = Scene3DModel()
     private let raster = SceneRaster3D()
+    private var tiltShift: TiltShift3D?
+    private var tiltRaster: TiltShiftRaster3D?
     private let tick: ((Double) -> Void)?
     private weak var container: Element?
     private var spec = Value.null
@@ -63,6 +65,7 @@ public final class SceneDriver3D {
         if changed, !scene.swayNodes.isEmpty { stirred = true }
         if element.frame.size != size {
             size = element.frame.size
+            if !size.width.isFinite || !size.height.isFinite || size.width < 1 || size.height < 1 { tiltRaster = nil }
             needsDraw = true
         }
     }
@@ -79,6 +82,8 @@ public final class SceneDriver3D {
         view.triangles = scene.limits.triangles
         view.shadows = SceneShadows3D(fields)
         linear = fields?["linear"]?.isTruthy ?? false
+        tiltShift = linear ? nil : TiltShift3D(fields?["tiltShift"])
+        if tiltShift == nil { tiltRaster = nil }
         scene.wind = Scene3DModel.wind(fields?["fields"] ?? .null)
         paused = fields?["paused"]?.isTruthy ?? false
         let ticked = ticking
@@ -123,8 +128,9 @@ public final class SceneDriver3D {
 
     @discardableResult
     public func draw(width: Int, height: Int) -> Bool {
-        guard size.width >= 1, size.height >= 1 else { return false }
+        guard size.width.isFinite, size.height.isFinite, size.width >= 1, size.height >= 1 else { tiltRaster = nil; return false }
         if width == raster.width, height == raster.height, !raster.pixels.isEmpty, !needsDraw { return false }
+        if width != raster.width || height != raster.height { tiltRaster = nil }
         let start = DispatchTime.now().uptimeNanoseconds
         if needsUpdate { scene.update() }
         needsUpdate = false
@@ -132,7 +138,15 @@ public final class SceneDriver3D {
         look(after: unseen)
         unseen = 0
         needsDraw = false
-        guard raster.draw(scene, view, width: width, height: height) else { return false }
+        guard raster.draw(scene, view, width: width, height: height) else { tiltRaster = nil; needsDraw = true; return false }
+        if let effect = tiltShift {
+            let pass = tiltRaster ?? TiltShiftRaster3D()
+            let frame = TiltShiftFrame(effect: effect, pixelsPerPoint: Float(CGFloat(width) / size.width))
+            let budget = max(0, scene.limits.textureBytes - raster.bytes)
+            if raster.postprocess({ pass.apply(frame, width: width, height: height, pixels: &$0, byteLimit: budget) }) {
+                tiltRaster = pass
+            } else { tiltRaster = nil }
+        }
         drawMs = Double(DispatchTime.now().uptimeNanoseconds - start) / 1e6
         return true
     }
@@ -170,10 +184,11 @@ public final class SceneDriver3D {
 
     public func release() {
         raster.release()
+        tiltRaster = nil
         needsDraw = true
     }
 
-    public var bufferBytes: Int { raster.bytes }
+    public var bufferBytes: Int { raster.bytes + (tiltRaster?.bytes ?? 0) }
 
     private static func arguments(_ id: String, _ point: F3) -> [Value] {
         [.string(id), Scene3DModel.rounded(point.x), Scene3DModel.rounded(point.y), Scene3DModel.rounded(point.z)]

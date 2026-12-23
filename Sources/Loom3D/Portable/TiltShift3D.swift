@@ -56,6 +56,15 @@ struct TiltShift3D: Equatable {
         return count
     }
 
+    static func levelSizes(width: Int, height: Int, count: Int) -> [SIMD2<Int>] {
+        var w = width, h = height
+        return (0..<max(0, min(count, maxLevels))).map { _ in
+            w = (w + 1) / 2
+            h = (h + 1) / 2
+            return SIMD2(w, h)
+        }
+    }
+
     func blurredRows(height: Int) -> [Range<Int>] {
         guard height > 0 else { return [] }
         let top = min(height, max(0, Int((Float(height) * (focus - band)).rounded(.up)) + 1))
