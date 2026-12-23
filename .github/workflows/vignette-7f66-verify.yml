@@ -1,0 +1,156 @@
+name: Verify ordinary Scene3D vignette on current base
+on:
+  push:
+    branches: [dot-vignette-7f66-verify]
+    paths:
+      - '.github/workflows/vignette-7f66-verify.yml'
+      - '.dot-vignette/SceneVignette-private.patch'
+concurrency:
+  group: vignette-verify-${{ github.ref }}
+  cancel-in-progress: false
+permissions:
+  contents: read
+jobs:
+  portable:
+    name: Scene3D vignette on ${{ matrix.os }}
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 120
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-24.04, windows-latest]
+    env:
+      OFFICIAL_BASE: 7f6662c5a047768718cdcee1fa92820a13c616c2
+      OVERLAY_SHA: f84a9559aa9e8f159bd019b9580c7899aab3d6d952d4747f99c5bdaaa1cd7519
+      DRIVER_TEST_SHA: 435e5996283f7bf6cf154784637abb0d30aae0de99d3f301219df4229a497f4f
+      LOOM_PORTABLE: '1'
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+        with:
+          ref: ${{ github.sha }}
+          path: overlay
+          persist-credentials: false
+      - name: Fetch exact official base without credentials and inject only negative control
+        shell: bash
+        run: |
+          set -euo pipefail
+          test "$GITHUB_REF" = refs/heads/dot-vignette-7f66-verify
+          test "$(git -C overlay rev-parse HEAD)" = "$GITHUB_SHA"
+          [[ "$OFFICIAL_BASE" =~ ^[0-9a-f]{40}$ ]]
+          [[ "$OVERLAY_SHA" =~ ^[0-9a-f]{64}$ ]]
+          root=$(pwd -P)
+          : > "$root/empty-gitconfig"
+          mkdir "$root/vignette-logs"
+          patch="$root/reviewed.patch"
+          git -C overlay cat-file blob "$GITHUB_SHA:.dot-vignette/SceneVignette-private.patch" > "$patch"
+          test "$(sha256sum "$patch" | cut -d' ' -f1)" = "$OVERLAY_SHA"
+          mkdir upstream
+          git -C upstream init
+          git -C upstream config core.autocrlf false
+          git -C upstream config core.eol lf
+          env -u GITHUB_TOKEN -u GH_TOKEN GIT_TERMINAL_PROMPT=0 GIT_CONFIG_NOSYSTEM=1 GIT_CONFIG_GLOBAL="$root/empty-gitconfig" git -C upstream -c credential.helper= -c credential.interactive=never -c http.extraHeader= fetch --no-tags --depth=1 https://github.com/TelegramMessenger/Loom.git "$OFFICIAL_BASE"
+          git -C upstream checkout --detach FETCH_HEAD
+          test "$(git -C upstream rev-parse HEAD)" = "$OFFICIAL_BASE"
+          test -z "$(git -C upstream status --porcelain --untracked-files=all)"
+          git -C upstream apply --check --whitespace=error-all "$patch"
+          bash upstream/scripts/unsafe-diff.sh - < "$patch"
+          test_path=Tests/Loom3DPortableTests/SceneVignetteDriverTests.swift
+          test ! -e "upstream/$test_path"
+          git -C upstream apply --check --whitespace=error-all --include="$test_path" "$patch"
+          git -C upstream apply --whitespace=error-all --include="$test_path" "$patch"
+          test "$(sha256sum "upstream/$test_path" | cut -d' ' -f1)" = "$DRIVER_TEST_SHA"
+          git -C upstream diff --exit-code
+          test "$(git -C upstream status --porcelain --untracked-files=all)" = "?? $test_path"
+          printf 'Official base %s\nOverlay commit %s\nPatch SHA256 %s\nBaseline driver test SHA256 %s\n' "$OFFICIAL_BASE" "$GITHUB_SHA" "$OVERLAY_SHA" "$DRIVER_TEST_SHA" | tee "$root/vignette-logs/provenance.log"
+      - name: Import official Swift signing keys
+        if: runner.os == 'Linux'
+        shell: bash
+        run: curl --fail --silent --show-error --location --compressed https://www.swift.org/keys/all-keys.asc | gpg --batch --import -
+      - uses: swift-actions/setup-swift@364295d9c23900ce04d4e5cc708387921b4e50f9
+        if: runner.os == 'Linux'
+        with:
+          swift-version: '6.2.3'
+      - uses: compnerd/gha-setup-swift@57fe462cd3c7b05ae8fcff79b00719312e305257
+        if: runner.os == 'Windows'
+        with:
+          swift-version: swift-6.2.3-release
+          swift-build: 6.2.3-RELEASE
+      - name: Prove actual pristine SceneDriver regression before applying candidate
+        shell: bash
+        working-directory: upstream
+        run: |
+          set -euo pipefail
+          root=$(cd .. && pwd -P)
+          logs="$root/vignette-logs"
+          patch="$root/reviewed.patch"
+          unset GITHUB_TOKEN GH_TOKEN
+          export GIT_TERMINAL_PROMPT=0 GIT_CONFIG_NOSYSTEM=1 GIT_CONFIG_GLOBAL="$root/empty-gitconfig"
+          swift --version | tee "$logs/swift-version.log"
+          grep -E 'Swift version 6\.2\.3([ .(-]|$)' "$logs/swift-version.log"
+          test_flags=()
+          if [[ "$RUNNER_OS" == Windows ]]; then
+            test_flags=(-Xlinker /STACK:8388608)
+            export MSYS2_ARG_CONV_EXCL=/STACK:
+          fi
+          test_path=Tests/Loom3DPortableTests/SceneVignetteDriverTests.swift
+          test "$(sha256sum "$test_path" | cut -d' ' -f1)" = "$DRIVER_TEST_SHA"
+          git diff --exit-code
+          test "$(git status --porcelain --untracked-files=all)" = "?? $test_path"
+          set +e
+          swift test "${test_flags[@]}" --filter 'SceneVignetteDriverTests.*testVignetteChangesActualSceneCornersAndPreservesCenterAndAlpha' 2>&1 | tee "$logs/baseline.log"
+          baseline_status=${PIPESTATUS[0]}
+          set -e
+          test "$baseline_status" -ne 0
+          grep -E 'Test Case .*SceneVignetteDriverTests.*testVignetteChangesActualSceneCornersAndPreservesCenterAndAlpha.*failed' "$logs/baseline.log"
+          grep -E 'Executed 1 tests?, with [1-9][0-9]* failures?' "$logs/baseline.log"
+          grep -E 'SceneVignetteDriverTests\.swift:.*PORTABLE_VIGNETTE_REQUIRED' "$logs/baseline.log"
+          if grep -E 'Test Case .*testVignetteChangesActualSceneCornersAndPreservesCenterAndAlpha.*skipped' "$logs/baseline.log"; then exit 1; fi
+          rm -- "$test_path"
+          git diff --exit-code
+          test -z "$(git status --porcelain --untracked-files=all)"
+          rm -rf -- .build
+          test ! -e .build
+          git apply --check --whitespace=error-all "$patch"
+          git apply --whitespace=error-all "$patch"
+          git diff --check
+          cat > "$logs/candidate.sha256" <<'HASHES'
+          0cafac33d684a108060375e498c95c4f9aed0f32c5f3185aeacbbc09462e2f91  Devkit/desktop/README.md
+          c486bf18504cb713c02e7acf794509773044ceb3c3c5eb18094b49545293714f  Sources/Loom3D/Portable/SceneDriver3D.swift
+          12be47bfb9f8025a8803913abc801b0491809abf0a2b70d3f4f30e0d987e11a4  Sources/Loom3D/Portable/SceneRaster3D.swift
+          93812e05a545f28224aebefd842571d489ca54b0f9d51ae795dab59d0231390c  Sources/Loom3D/Portable/SceneVignette3D.swift
+          38d0876c197798f5077ed18d0a777635d4656971c106e058344f0776acb18bd5  Sources/Loom3D/ScenePlugin.swift
+          435e5996283f7bf6cf154784637abb0d30aae0de99d3f301219df4229a497f4f  Tests/Loom3DPortableTests/SceneVignetteDriverTests.swift
+          aebdd71341dff1079bca98440a5b21982eea34935c0f860c55871210baf2e879  Tests/Loom3DPortableTests/SceneVignetteRasterTests.swift
+          c680f47b8dfa6e73ffdc1f9f7c92ceed7ca4814a012714318ee9eb2bef88820c  Tests/Loom3DTests/SceneVignetteMetalTests.swift
+          615062f99b28f9b1266697f3f50249dfdd213cfefb6de33dbdf3d81f93eebe1f  docs/loom3d.md
+          HASHES
+          sha256sum -c "$logs/candidate.sha256" | tee "$logs/candidate-hashes.log"
+      - name: Run actual clean portable Scene3D tests
+        shell: bash
+        working-directory: upstream
+        run: |
+          set -euo pipefail
+          logs="$(cd .. && pwd -P)/vignette-logs"
+          sha256sum -c "$logs/candidate.sha256"
+          if [[ "$RUNNER_OS" == Windows ]]; then
+            MSYS2_ARG_CONV_EXCL=/STACK: swift test -Xlinker /STACK:8388608 --filter 'Loom3DPortableTests|Loom3DPhysicsTests' 2>&1 | tee "$logs/candidate.log"
+          else
+            swift test --filter 'Loom3DPortableTests|Loom3DPhysicsTests' 2>&1 | tee "$logs/candidate.log"
+          fi
+          for test_name in \
+            testVignetteChangesActualSceneCornersAndPreservesCenterAndAlpha \
+            testVignetteConfigurationResizeAndRelease \
+            testOrdinaryVignetteIgnoresEnabledASCIIRecordsButKeepsDisabledRecords \
+            testInvalidAndDisabledRequestsDoNotWrite \
+            testPremultipliedColorsAgainstIndependentScalarFormula; do
+            grep -E "Test Case .*SceneVignette.*${test_name}.*passed" "$logs/candidate.log"
+          done
+          grep -E 'Test Suite .*SceneVignetteDriverTests.*passed' "$logs/candidate.log"
+          grep -E 'Test Suite .*SceneVignetteRasterTests.*passed' "$logs/candidate.log"
+          grep -E 'Test Suite .*ScenePhysics3DTests.*passed' "$logs/candidate.log"
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        if: always()
+        with:
+          name: vignette-portable-${{ matrix.os }}
+          path: vignette-logs/
+          if-no-files-found: warn
