@@ -1,0 +1,203 @@
+name: Verify Scene3D spatial audio candidate
+on:
+  push:
+    branches: [dot-spatial-audio-verify]
+    paths:
+      - '.github/workflows/spatial-audio-verify.yml'
+      - '.dot-spatial-audio/SceneSpatialAudio-private.patch'
+concurrency:
+  group: spatial-audio-verify-${{ github.ref }}
+  cancel-in-progress: false
+permissions:
+  contents: read
+jobs:
+  verify:
+    name: Scene3D spatial audio on ${{ matrix.os }}
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 120
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-24.04, windows-latest]
+    env:
+      OFFICIAL_BASE: d9440a895924356281db8db951590aebc73dc53a
+      OVERLAY_SHA: 095fc62a065ba5e6be8ace739850b120a16c02ec90e6237a28a8683d0be96947
+      HOST_TEST_SHA: 6ab0cb751a00c152de6716689b5ebc0f8c315f728f0c0e45dc15f470f7ad46e8
+      LOOM_PORTABLE: '1'
+      LOOM_HOST_CAPTURE: '1'
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+        with:
+          ref: ${{ github.sha }}
+          path: overlay
+          persist-credentials: false
+      - name: Fetch exact official base and inject only the negative-control test
+        shell: bash
+        run: |
+          set -euo pipefail
+          test "$GITHUB_REF" = refs/heads/dot-spatial-audio-verify
+          test "$(git -C overlay rev-parse HEAD)" = "$GITHUB_SHA"
+          [[ "$OFFICIAL_BASE" =~ ^[0-9a-f]{40}$ ]]
+          [[ "$OVERLAY_SHA" =~ ^[0-9a-f]{64}$ ]]
+          root=$(pwd -P)
+          : > "$root/empty-gitconfig"
+          mkdir "$root/spatial-logs"
+          patch="$root/reviewed.patch"
+          git -C overlay cat-file blob "$GITHUB_SHA:.dot-spatial-audio/SceneSpatialAudio-private.patch" > "$patch"
+          test "$(sha256sum "$patch" | cut -d' ' -f1)" = "$OVERLAY_SHA"
+          mkdir upstream
+          git -C upstream init
+          git -C upstream config core.autocrlf false
+          git -C upstream config core.eol lf
+          env -u GITHUB_TOKEN -u GH_TOKEN GIT_TERMINAL_PROMPT=0 GIT_CONFIG_NOSYSTEM=1 GIT_CONFIG_GLOBAL="$root/empty-gitconfig" git -C upstream -c credential.helper= -c credential.interactive=never -c http.extraHeader= fetch --no-tags --depth=1 https://github.com/TelegramMessenger/Loom.git "$OFFICIAL_BASE"
+          git -C upstream checkout --detach FETCH_HEAD
+          test "$(git -C upstream rev-parse HEAD)" = "$OFFICIAL_BASE"
+          test -z "$(git -C upstream status --porcelain --untracked-files=all)"
+          git -C upstream apply --check --whitespace=error-all "$patch"
+          bash upstream/scripts/unsafe-diff.sh - < "$patch"
+          test_path=Devkit/desktop/Tests/LoomDesktopTests/SceneSpatialAudioTests.swift
+          test ! -e "upstream/$test_path"
+          git -C upstream apply --check --whitespace=error-all --include="$test_path" "$patch"
+          git -C upstream apply --whitespace=error-all --include="$test_path" "$patch"
+          test "$(sha256sum "upstream/$test_path" | cut -d' ' -f1)" = "$HOST_TEST_SHA"
+          git -C upstream diff --exit-code
+          test "$(git -C upstream status --porcelain --untracked-files=all)" = "?? $test_path"
+          printf 'Official base %s\nOverlay commit %s\nPatch SHA256 %s\nBaseline test SHA256 %s\n' "$OFFICIAL_BASE" "$GITHUB_SHA" "$OVERLAY_SHA" "$HOST_TEST_SHA" | tee "$root/spatial-logs/provenance.log"
+      - uses: ./upstream/.github/actions/setup-ffmpeg
+      - name: Install ordinary GPUI Linux dependencies
+        if: runner.os == 'Linux'
+        shell: bash
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y imagemagick libasound2-dev libfontconfig-dev libwayland-dev libx11-xcb-dev libxcb-randr0-dev libxcb-xfixes0-dev libxkbcommon-dev libxkbcommon-x11-dev mesa-vulkan-drivers pkg-config x11-apps xdotool xvfb
+      - name: Import official Swift signing keys
+        if: runner.os == 'Linux'
+        shell: bash
+        run: curl --fail --silent --show-error --location --compressed https://www.swift.org/keys/all-keys.asc | gpg --batch --import -
+      - uses: swift-actions/setup-swift@364295d9c23900ce04d4e5cc708387921b4e50f9
+        if: runner.os == 'Linux'
+        with:
+          swift-version: '6.2.3'
+      - uses: compnerd/gha-setup-swift@57fe462cd3c7b05ae8fcff79b00719312e305257
+        if: runner.os == 'Windows'
+        with:
+          swift-version: swift-6.2.3-release
+          swift-build: 6.2.3-RELEASE
+      - name: Build GPUI capture library once, prove baseline red, then run candidate host tests
+        shell: bash
+        working-directory: upstream/Devkit/desktop
+        run: |
+          set -euo pipefail
+          root=$(cd ../../.. && pwd -P)
+          upstream="$root/upstream"
+          logs="$root/spatial-logs"
+          patch="$root/reviewed.patch"
+          unset GITHUB_TOKEN GH_TOKEN CARGO_TARGET_DIR
+          export GIT_TERMINAL_PROMPT=0 GIT_CONFIG_NOSYSTEM=1 GIT_CONFIG_GLOBAL="$root/empty-gitconfig"
+          swift --version | tee "$logs/swift-version.log"
+          grep -E 'Swift version 6\.2\.3([ .(-]|$)' "$logs/swift-version.log"
+          (cd ../gpui; rustc --version; cargo --version) | tee "$logs/cargo-version.log"
+          grep -E '^rustc 1\.100\.0([ -]|$)' "$logs/cargo-version.log"
+          grep -E '^cargo 1\.100\.0([ -]|$)' "$logs/cargo-version.log"
+          export CARGO_PROFILE_RELEASE_LTO=thin
+          features=capture
+          link=()
+          test_flags=()
+          if [[ "$RUNNER_OS" == Linux ]]; then
+            name=libloom_gpui.so
+            link=(-- -C "link-arg=-Wl,-soname,$name")
+          else
+            test "$RUNNER_OS" = Windows
+            name=loom_gpui.dll
+            test_flags=(-Xlinker /STACK:8388608)
+            export MSYS2_ARG_CONV_EXCL=/STACK:
+          fi
+          library=$(
+            cd ../gpui
+            cargo rustc --release --locked --lib --crate-type cdylib --features "$features" --message-format=json-render-diagnostics "${link[@]}" |
+              python3 ../desktop/package-library.py "$name"
+          )
+          if [[ "$RUNNER_OS" == Windows ]]; then
+            library=$(cygpath -m "$library")
+            cp "$library/loom_gpui.dll.lib" "$library/loom_gpui.lib"
+            export PATH="$(cygpath -u "$library"):$PATH"
+          else
+            export LD_LIBRARY_PATH="$library${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}"
+          fi
+          export LOOM_HOST_LIBRARY="$library"
+          host_sha=$(sha256sum "$library/$name" | cut -d' ' -f1)
+          printf 'Rust host features %s\nRust host SHA256 %s\n' "$features" "$host_sha" | tee "$logs/host-library.log"
+          test_path=Devkit/desktop/Tests/LoomDesktopTests/SceneSpatialAudioTests.swift
+          test "$(sha256sum "$upstream/$test_path" | cut -d' ' -f1)" = "$HOST_TEST_SHA"
+          git -C "$upstream" diff --exit-code
+          set +e
+          swift test "${test_flags[@]}" --filter 'SceneSpatialAudioTests.*testAudioPlayAtUsesXYZInAScene' 2>&1 | tee "$logs/baseline-host.log"
+          baseline_status=${PIPESTATUS[0]}
+          set -e
+          test "$baseline_status" -ne 0
+          grep -E 'Test Case .*SceneSpatialAudioTests.*testAudioPlayAtUsesXYZInAScene.*failed' "$logs/baseline-host.log"
+          grep -E 'Executed 1 tests?, with [1-9][0-9]* failures?' "$logs/baseline-host.log"
+          grep -E 'SceneSpatialAudioTests\.swift:.*XCTAssertEqual failed.*0\.0441941' "$logs/baseline-host.log"
+          if grep -E 'Test Case .*testAudioPlayAtUsesXYZInAScene.*skipped' "$logs/baseline-host.log"; then exit 1; fi
+          rm -- "$upstream/$test_path"
+          git -C "$upstream" diff --exit-code
+          test -z "$(git -C "$upstream" status --porcelain --untracked-files=all)"
+          rm -rf -- "$upstream/Devkit/desktop/.build"
+          test ! -e "$upstream/Devkit/desktop/.build"
+          git -C "$upstream" apply --check --whitespace=error-all "$patch"
+          git -C "$upstream" apply --whitespace=error-all "$patch"
+          git -C "$upstream" diff --check
+          cat > "$logs/candidate.sha256" <<'HASHES'
+          94330355537da1618cd626ee0269afe3eb2103f3c48372492a1fa60fccd1bc5b  Sources/Loom3D/AudioSpatial3D.swift
+          a7a8fadda4877e7e9e1c32886adbe438a7c72d973d7f2b3b9070d75b31274e04  Sources/Loom3D/Portable/SceneDriver3D.swift
+          2ae1a745ed58fb7cfc7cef50e6c0ec466989134a239d2f765d2d069455e28aaf  Sources/Loom3D/Portable/SceneAudio3D.swift
+          0f6588a1c135b104a1dd2d3a3dcba23b06d37ca121365502d0ab4260fd093441  Devkit/desktop/README.md
+          4560d169893184123da4d90b8036de32472922638dade5229f807a5570105fd5  Devkit/desktop/Sources/LoomDesktop/Scenes.swift
+          6ab0cb751a00c152de6716689b5ebc0f8c315f728f0c0e45dc15f470f7ad46e8  Devkit/desktop/Tests/LoomDesktopTests/SceneSpatialAudioTests.swift
+          12fc3a7b228081ab5bb94b0b048affcd745609112de1b05d751d6e05094b4945  Sources/Loom3D/Portable/Scene.swift
+          a81d52ba8148ae5d957c7cec9a80fa47828bed0ffeeedc1dbde4958bbe89d6d4  Tests/Loom3DPortableTests/SceneAudio3DTests.swift
+          8f8b51197fe4e850703a475b76231b18547b87f3803a5b735bafc38f5151898d  Devkit/desktop/Sources/LoomDesktop/DocumentAudio.swift
+          HASHES
+          (cd "$upstream"; sha256sum -c "$logs/candidate.sha256") | tee "$logs/candidate-hashes.log"
+          test "$(sha256sum "$library/$name" | cut -d' ' -f1)" = "$host_sha"
+          swift test "${test_flags[@]}" --filter 'SceneSpatialAudioTests|DocumentAudioTests|SceneTests' 2>&1 | tee "$logs/candidate-host.log"
+          test "$(sha256sum "$library/$name" | cut -d' ' -f1)" = "$host_sha"
+          for test_name in \
+            testSceneSoundUsesRealCameraAndNodePlacement \
+            testAudioPlayAtUsesXYZInAScene \
+            testThePrimaryListenerStaysWithItsSceneAndSecondaryPauseDoesNotPauseAudio \
+            testRemovingASceneStopsItsLoopAndRecreatingItStartsANewVoice \
+            testPlainTwoDimensionalMixerPlacementRemainsUnchanged \
+            testASilentSceneDoesNotCreateAnAudioSession; do
+            grep -E "Test Case .*SceneSpatialAudioTests.*${test_name}.*passed" "$logs/candidate-host.log"
+          done
+          grep -E 'Test Suite .*DocumentAudioTests.*passed' "$logs/candidate-host.log"
+          grep -E 'Test Suite .*SceneTests.*passed' "$logs/candidate-host.log"
+          printf 'Same built Rust host SHA256 after candidate %s\n' "$host_sha" >> "$logs/host-library.log"
+          rm -rf -- "$upstream/Devkit/desktop/.build" "$upstream/Devkit/gpui/target"
+      - name: Run actual portable Scene3D and audio mixer tests
+        shell: bash
+        working-directory: upstream
+        run: |
+          set -euo pipefail
+          logs="$(cd .. && pwd -P)/spatial-logs"
+          sha256sum -c "$logs/candidate.sha256"
+          if [[ "$RUNNER_OS" == Windows ]]; then
+            MSYS2_ARG_CONV_EXCL=/STACK: swift test -Xlinker /STACK:8388608 --filter 'Loom3DPortableTests|Loom3DPhysicsTests|LoomAudioMixerTests' 2>&1 | tee "$logs/candidate-portable.log"
+          else
+            swift test --filter 'Loom3DPortableTests|Loom3DPhysicsTests|LoomAudioMixerTests' 2>&1 | tee "$logs/candidate-portable.log"
+          fi
+          for test_name in \
+            testSharedListenerBasisMatchesNativeFallbacks \
+            testActualSceneWorldPositionAndRenderedCameraFollowStateWithoutExtraClock \
+            testListenerUsesTheActualEasedFollowCamera \
+            testForeignHiddenRemovedAndTrustDroppedNodesAreNotSpatialMembers; do
+            grep -E "Test Case .*SceneAudio3DTests.*${test_name}.*passed" "$logs/candidate-portable.log"
+          done
+          grep -E 'Test Suite .*SceneAudio3DTests.*passed' "$logs/candidate-portable.log"
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        if: always()
+        with:
+          name: spatial-audio-${{ matrix.os }}
+          path: spatial-logs/
+          if-no-files-found: warn
