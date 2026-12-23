@@ -1,0 +1,1958 @@
+diff --git a/packages/PlatformServices/Sources/PlatformWindows/WindowsMediaControls.swift b/packages/PlatformServices/Sources/PlatformWindows/WindowsMediaControls.swift
+index 1adefdaab..8fb9a7e7c 100644
+--- a/packages/PlatformServices/Sources/PlatformWindows/WindowsMediaControls.swift
++++ b/packages/PlatformServices/Sources/PlatformWindows/WindowsMediaControls.swift
+@@ -100,6 +100,8 @@ public final class WindowsMediaControls: PlatformMediaControls {
+     private var controlsGeneration = 0
+     private var controlsPresent = true
+     private var refresh: PlatformObservation?
++    private var refreshID = 0
++    private var refreshDeadline: Double?
+     private var observation: PlatformObservation?
+ 
+     public init(host: WindowsMediaHost, now: @escaping () -> Double = { ProcessInfo.processInfo.systemUptime }, schedule: @escaping Schedule = WindowsMediaControls.scheduleOnBackgroundQueue) {
+@@ -161,20 +163,40 @@ public final class WindowsMediaControls: PlatformMediaControls {
+             shown = generation == controlsGeneration ? applied : nil
+         }
+         isApplying = false
++        let deadline = refreshDeadlineForShown()
++        if refreshDeadline == deadline {
++            lock.unlock()
++            return
++        }
+         let previous = refresh
+         refresh = nil
+-        let generation = controlsGeneration
+-        let delay = refreshDelay()
++        refreshID &+= 1
++        let id = refreshID
++        refreshDeadline = deadline
+         lock.unlock()
+         previous?.cancel()
+-        guard let delay = delay else { return }
+-        let next = schedule(delay) { [weak self] in self?.sync() }
+-        let replaced: PlatformObservation? = lock.withLock {
+-            guard generation == controlsGeneration else { return next }
+-            defer { refresh = next }
+-            return refresh
++        guard let deadline else { return }
++        let next = schedule(max(0.1, deadline - now())) { [weak self] in self?.fired(id) }
++        let obsolete = lock.withLock {
++            guard refreshID == id else { return true }
++            refresh = next
++            return false
+         }
+-        replaced?.cancel()
++        if obsolete { next.cancel() }
++    }
++
++    private func fired(_ id: Int) {
++        lock.lock()
++        guard refreshID == id else {
++            lock.unlock()
++            return
++        }
++        let completed = refresh
++        refresh = nil
++        refreshDeadline = nil
++        refreshID &+= 1
++        lock.unlock()
++        withExtendedLifetime(completed) { sync() }
+     }
+ 
+     private func nextStep() -> Step? {
+@@ -197,9 +219,9 @@ public final class WindowsMediaControls: PlatformMediaControls {
+         return .apply(Shown(state: next.state, position: last.position, at: last.at, advance: last.advance), changes)
+     }
+ 
+-    private func refreshDelay() -> TimeInterval? {
++    private func refreshDeadlineForShown() -> TimeInterval? {
+         guard let shown = shown, shown.advance > 0, !shown.state.timeline.atEnd else { return nil }
+-        return max(0.1, shown.at + Self.timelineInterval - now())
++        return shown.at + Self.timelineInterval
+     }
+ 
+     private func snapshot(at time: Double) -> Shown? {
+diff --git a/packages/PlatformServices/Sources/PlatformWindows/WindowsNotificationCenter.swift b/packages/PlatformServices/Sources/PlatformWindows/WindowsNotificationCenter.swift
+index 60d42df83..f600da457 100644
+--- a/packages/PlatformServices/Sources/PlatformWindows/WindowsNotificationCenter.swift
++++ b/packages/PlatformServices/Sources/PlatformWindows/WindowsNotificationCenter.swift
+@@ -5,6 +5,11 @@ public enum WindowsNotificationError: Error {
+     case cancelled
+ }
+ 
++public enum WindowsToastCleanup {
++    case onInstall
++    case onFirstPost
++}
++
+ public enum WindowsToastSetting {
+     case enabled
+     case disabled
+@@ -50,8 +55,9 @@ public final class WindowsNotificationCenter: PlatformNotifications {
+     private var replies: [String: PlatformNotificationReplyAction] = [:]
+     private var records: [Key: Record] = [:]
+     private var lastNumber: UInt64 = 0
++    private var needsCleanup = true
+ 
+-    public init(bus: WindowsToastBus, packagedSounds: [String: String] = [:], pictures: URL? = nil, isolate: ((@escaping () -> Void) -> Void)? = nil,
++    public init(bus: WindowsToastBus, packagedSounds: [String: String] = [:], pictures: URL? = nil, clearPrevious: WindowsToastCleanup = .onInstall, isolate: ((@escaping () -> Void) -> Void)? = nil,
+                 deliver: @escaping (@escaping () -> Void) -> Void = { DispatchQueue.main.async(execute: $0) }) {
+         let queue = DispatchQueue(label: "org.telegram.windows-notifications")
+         self.bus = bus
+@@ -60,10 +66,7 @@ public final class WindowsNotificationCenter: PlatformNotifications {
+         self.isolate = isolate ?? { queue.async(execute: $0) }
+         self.deliver = deliver
+         observation = bus.observe { [weak self] arguments, input in self?.run { $0.respond(arguments, input) } }
+-        run {
+-            $0.bus.removeAll()
+-            $0.pictures.removeAll()
+-        }
++        if clearPrevious == .onInstall { run { $0.clearPreviousIfNeeded() } }
+         withSetting { _ in }
+     }
+ 
+@@ -152,7 +155,15 @@ public final class WindowsNotificationCenter: PlatformNotifications {
+         }
+     }
+ 
++    private func clearPreviousIfNeeded() {
++        guard needsCleanup else { return }
++        needsCleanup = false
++        bus.removeAll()
++        pictures.removeAll()
++    }
++
+     private func show(_ request: PlatformNotificationRequest) throws -> PlatformDeliveredNotification {
++        clearPreviousIfNeeded()
+         let key = Key(account: request.userInfo["accountId"] as? Int64, identifier: request.identifier)
+         let notification = PlatformDeliveredNotification(identifier: request.identifier, userInfo: request.userInfo)
+         lastNumber += 1
+diff --git a/packages/PlatformServices/Tests/PlatformWindowsTests/WindowsMediaControlsTests.swift b/packages/PlatformServices/Tests/PlatformWindowsTests/WindowsMediaControlsTests.swift
+index 1f60ba324..54cd85785 100644
+--- a/packages/PlatformServices/Tests/PlatformWindowsTests/WindowsMediaControlsTests.swift
++++ b/packages/PlatformServices/Tests/PlatformWindowsTests/WindowsMediaControlsTests.swift
+@@ -167,6 +167,21 @@ final class WindowsMediaControlsTests: XCTestCase {
+         XCTAssertTrue(timers.isEmpty)
+     }
+ 
++    func testFrequentPositionUpdatesKeepTheScheduledRefreshAndLatestPosition() {
++        publish(duration: 180)
++        for tick in 1...1200 {
++            let time = Double(tick) * 0.05
++            wait(100 + time - clock)
++            publish(duration: 180, elapsed: time + 0.05)
++        }
++        XCTAssertEqual(lastTimer, 13)
++        XCTAssertEqual(timers.count, 1)
++        XCTAssertEqual(host.state?.timeline.position, 600_500_000)
++        publish(state: .paused, duration: 180, elapsed: 60.05, rate: 0)
++        XCTAssertTrue(timers.isEmpty)
++        XCTAssertEqual(host.state?.status, .paused)
++    }
++
+     func testOnlyJumpsMoveTheTimeline() {
+         publish()
+         _ = host.takeCalls()
+diff --git a/packages/PlatformServices/Tests/PlatformWindowsTests/WindowsToastPictureTests.swift b/packages/PlatformServices/Tests/PlatformWindowsTests/WindowsToastPictureTests.swift
+index 09b833f4c..d3aac49d0 100644
+--- a/packages/PlatformServices/Tests/PlatformWindowsTests/WindowsToastPictureTests.swift
++++ b/packages/PlatformServices/Tests/PlatformWindowsTests/WindowsToastPictureTests.swift
+@@ -10,6 +10,22 @@ final class WindowsToastPictureTests: XCTestCase {
+ 
+     override func tearDown() { try? FileManager.default.removeItem(at: folder) }
+ 
++    func testAttachingTheClientKeepsHistoryAndPicturesUntilItsFirstPost() throws {
++        XCTAssertTrue(post("earlier", dot))
++        let earlier = try XCTUnwrap(files().first)
++        center = WindowsNotificationCenter(bus: toasts, pictures: folder, clearPrevious: .onFirstPost, isolate: { $0() }, deliver: { $0() })
++        XCTAssertEqual(toasts.titles, ["earlier"])
++        XCTAssertTrue(FileManager.default.fileExists(atPath: earlier.path))
++        XCTAssertEqual(toasts.posted.count, 1)
++        XCTAssertTrue(post("current", dot))
++        let current = try XCTUnwrap(files().first)
++        XCTAssertNotEqual(current, earlier)
++        XCTAssertFalse(FileManager.default.fileExists(atPath: earlier.path))
++        XCTAssertTrue(post("another", nil))
++        XCTAssertEqual(toasts.titles, ["current", "another"])
++        XCTAssertEqual(files(), [current])
++    }
++
+     func testThePictureKeepsItsPixels() throws {
+         let image = picture(width: 2, height: 2, pixels: [255, 0, 0, 255, 0, 64, 32, 128, 0, 0, 0, 0, 10, 20, 30, 255])
+         XCTAssertTrue(post("m1", image))
+diff --git a/tools/portable-client/Hosts/ClientApp/ClientMedia.swift b/tools/portable-client/Hosts/ClientApp/ClientMedia.swift
+index 53cf415e2..398469c50 100644
+--- a/tools/portable-client/Hosts/ClientApp/ClientMedia.swift
++++ b/tools/portable-client/Hosts/ClientApp/ClientMedia.swift
+@@ -66,6 +66,8 @@ final class ClientMedia {
+     let downloads: Downloads
+     let uploads: Uploads
+     private(set) var player: ClientPlayer?
++    private var playbackGeneration = 0
++    private let mediaKeys: ClientMediaKeys?
+     var protected: Set<PeerId> = []
+     var changed: (() -> Void)?
+     var advanced: (() -> Void)?
+@@ -80,7 +82,8 @@ final class ClientMedia {
+     private var animated: [String: TelegramMediaFile]?
+     private var isReading = false
+ 
+-    init(_ account: Account, engine: TelegramEngine, pictures: ClientPictures) {
++    init(_ account: Account, engine: TelegramEngine, pictures: ClientPictures, mediaKeys: ClientMediaKeys? = ClientMediaKeys.system()) {
++        self.mediaKeys = mediaKeys
+         (self.account, self.engine, self.pictures, downloads, uploads) = (account, engine, pictures, Downloads(account.postbox.mediaBox), Uploads(account.pendingMessageManager.pendingMediaUploads))
+         let moved: (Bool) -> Void = { [weak self] settled in
+             settled ? self?.changed?() : self?.advanced?()
+@@ -89,7 +92,10 @@ final class ClientMedia {
+         (uploads.changed, downloads.changed) = (moved, moved)
+     }
+ 
+-    deinit { disposables.dispose() }
++    deinit {
++        mediaKeys?.clear()
++        disposables.dispose()
++    }
+ 
+     func item(_ message: Message) -> ClientItem? {
+         guard let item = describe(message) else { return nil }
+@@ -318,13 +324,28 @@ final class ClientMedia {
+         if let player, player.key == item.key, player.message == message { return player.toggle() }
+         let edge = Double(max(item.size.width, item.size.height)) * Screen.scale, path = account.postbox.mediaBox.completedResourcePath(motion.resource)
+         guard let session = path.map({ Self.session($0, edge: edge) }) ?? stream(motion, item.bytes, edge: edge) else { return }
++        playbackGeneration &+= 1
++        let generation = playbackGeneration, isAudio = item.isAudio
++        mediaKeys?.clear()
+         player = nil
+-        player = ClientPlayer(session, item: item, message: message, changed: { [weak self] in self?.advanced?() }, ended: { [weak self] in self?.stop() })
++        let player = ClientPlayer(session, item: item, message: message, changed: { [weak self] in
++            guard let self, self.playbackGeneration == generation else { return }
++            self.mediaKeys?.update(self.player, isAudio: isAudio)
++            self.advanced?()
++        }, ended: { [weak self] in
++            guard let self, self.playbackGeneration == generation else { return }
++            self.stop()
++        })
++        guard playbackGeneration == generation else { return }
++        self.player = player
++        mediaKeys?.update(player, isAudio: isAudio)
+         if item.kind == .voice || item.kind == .round { let _ = engine.messages.markMessageContentAsConsumedInteractively(messageId: message).start() }
+         changed?()
+     }
+ 
+     func stop() {
++        playbackGeneration &+= 1
++        mediaKeys?.clear()
+         guard player != nil else { return }
+         player = nil
+         changed?()
+diff --git a/tools/portable-client/Hosts/ClientApp/ClientMediaKeys.swift b/tools/portable-client/Hosts/ClientApp/ClientMediaKeys.swift
+new file mode 100644
+index 000000000..382960ce6
+--- /dev/null
++++ b/tools/portable-client/Hosts/ClientApp/ClientMediaKeys.swift
+@@ -0,0 +1,93 @@
++import Foundation
++import PlatformServices
++
++protocol ClientMediaKeysPlayback: AnyObject {
++    var mediaKeyState: PlatformNowPlaying.State? { get }
++    var duration: Double { get }
++    var position: Double { get }
++    func toggle()
++    func seek(_ share: Double)
++}
++
++extension ClientPlayer: ClientMediaKeysPlayback {
++    var mediaKeyState: PlatformNowPlaying.State? {
++        switch state {
++        case .fetching: return nil
++        case .playing: return .playing
++        case .paused: return .paused
++        }
++    }
++}
++
++final class ClientMediaKeys {
++    private let controls: PlatformMediaControls
++    private var observation: PlatformObservation?
++    private weak var player: ClientMediaKeysPlayback?
++    private var generation = 0
++    private var available: PlatformMediaCommands = []
++
++    init(_ controls: PlatformMediaControls) {
++        self.controls = controls
++    }
++
++    static func system() -> ClientMediaKeys? {
++        #if os(Windows)
++        return ClientMediaKeys(Platform.current.mediaControls)
++        #else
++        return nil
++        #endif
++    }
++
++    deinit { clear() }
++
++    func update(_ player: ClientMediaKeysPlayback?, isAudio: Bool) {
++        guard let player, let state = player.mediaKeyState, state != .stopped else { return clear() }
++        let isNew = self.player !== player
++        if isNew {
++            clear()
++            self.player = player
++            let generation = self.generation
++            observation = controls.observeCommands { [weak self, weak player] command in
++                guard let self, let player, self.generation == generation, self.player === player else { return false }
++                return self.receive(command, player: player)
++            }
++        }
++        let commands: PlatformMediaCommands = player.duration.isFinite && player.duration > 0 ? [.seek] : []
++        if isNew || available != commands {
++            available = commands
++            controls.setAvailable(commands)
++        }
++        controls.publish(PlatformNowPlaying(title: "Telegram", kind: isAudio ? .audio : .video, state: state,
++                                            duration: player.duration, elapsed: player.position, rate: state == .playing ? 1 : 0))
++    }
++
++    func clear() {
++        guard observation != nil else { return }
++        generation &+= 1
++        player = nil
++        let observation = self.observation
++        self.observation = nil
++        observation?.cancel()
++        available = []
++        controls.publish(nil)
++        controls.setAvailable([])
++    }
++
++    private func receive(_ command: PlatformMediaCommand, player: ClientMediaKeysPlayback) -> Bool {
++        guard let state = player.mediaKeyState, state != .stopped else { return false }
++        switch command {
++        case .play:
++            if state == .paused { player.toggle() }
++        case .pause:
++            if state == .playing { player.toggle() }
++        case .togglePlayPause:
++            player.toggle()
++        case let .seek(seconds):
++            guard seconds.isFinite, player.duration.isFinite, player.duration > 0 else { return false }
++            player.seek(max(0, min(1, seconds / player.duration)))
++        case .nextTrack, .previousTrack:
++            return false
++        }
++        return true
++    }
++}
+diff --git a/tools/portable-client/Hosts/ClientApp/ClientPresence.swift b/tools/portable-client/Hosts/ClientApp/ClientPresence.swift
+index cde0102cd..f289ead78 100644
+--- a/tools/portable-client/Hosts/ClientApp/ClientPresence.swift
++++ b/tools/portable-client/Hosts/ClientApp/ClientPresence.swift
+@@ -58,6 +58,9 @@ final class ClientPresence {
+     private let used: ValuePromise<Bool>
+     private var plan = ClientPresencePlan()
+     private var timer: AnyObject?
++    private var sleeping = false
++    private var sleepObservers: [PlatformObservation] = []
++    private var request = 0
+     private(set) var isUsed: Bool
+     var changes: Signal<Bool, NoError> { used.get() }
+ 
+@@ -96,9 +99,25 @@ final class ClientPresence {
+             ClientPresence.followed?.touch()
+         }
+         #endif
++        #if os(Windows)
++        followSleep(Platform.current.workspace, active: { loom_host_active() })
++        #endif
++    }
++
++    deinit { sleepObservers.forEach { $0.cancel() } }
++
++    func followSleep(_ workspace: PlatformWorkspace, active: @escaping () -> Bool) {
++        sleepObservers.forEach { $0.cancel() }
++        sleepObservers = [workspace.observe(.willSleep) { [weak self] in
++            self?.sleeping = true
++            self?.activate(false)
++        }, workspace.observe(.didWake) { [weak self] in
++            self?.sleeping = false
++            self?.activate(active())
++        }]
+     }
+ 
+-    func activate(_ active: Bool) { run(plan.activate(active)) }
++    func activate(_ active: Bool) { run(plan.activate(active && !sleeping)) }
+ 
+     func touch() { plan.touch().map(run) }
+ 
+@@ -106,14 +125,16 @@ final class ClientPresence {
+         timer = nil
+         switch step {
+         case .ask:
+-            timer = wait(Self.patience) { [weak self] in self?.answer(nil) }
+-            ask { [weak self] in self?.answer($0) }
++            request &+= 1
++            let id = request
++            timer = wait(Self.patience) { [weak self] in self?.answer(nil, request: id) }
++            ask { [weak self] in self?.answer($0, request: id) }
+         case let .wait(seconds):
+             timer = wait(seconds) { [weak self] in
+                 guard let self else { return }
+                 self.run(self.plan.ask())
+             }
+-        case .rest: break
++        case .rest: request &+= 1
+         }
+         guard isUsed != plan.isUsed else { return }
+         isUsed = plan.isUsed
+@@ -121,5 +142,8 @@ final class ClientPresence {
+         loom_host_redraw()
+     }
+ 
+-    private func answer(_ idle: TimeInterval?) { plan.answer(idle).map(run) }
++    private func answer(_ idle: TimeInterval?, request: Int) {
++        guard self.request == request else { return }
++        plan.answer(idle).map(run)
++    }
+ }
+diff --git a/tools/portable-client/Hosts/ClientApp/ClientServices.swift b/tools/portable-client/Hosts/ClientApp/ClientServices.swift
+index 56a82b28e..524d930da 100644
+--- a/tools/portable-client/Hosts/ClientApp/ClientServices.swift
++++ b/tools/portable-client/Hosts/ClientApp/ClientServices.swift
+@@ -7,7 +7,9 @@ import PlatformServices
+ #if os(Linux)
+ import PlatformLinux
+ #elseif os(Windows)
++import LoomCore
+ import PlatformWindows
++import WindowsClipboard
+ #endif
+ 
+ enum ClientServices {
+@@ -48,27 +50,28 @@ enum ClientServices {
+                                  network: network.map { PortalNetwork(bus: $0, address: localAddress) })
+     }
+     #elseif os(Windows)
+-    static let secrets: PlatformSecrets? = nil
+-    static let idle = WindowsIdleTime(lastInput: { UInt32(exactly: loom_idle_last_input()) }, ticks: { loom_idle_ticks() })
++    static var secrets: PlatformSecrets? { Platform.current.secrets }
+ 
+-    static func install() {
+-        let pasteboard = WindowsPasteboard(Clipboard(NativeOwner()))
+-        Screen.copy = pasteboard.copyText
+-        let links = program().map { WindowsLinkHandler(executable: $0, registry: HostRegistry()) }
+-        ProcessIsolatedBackend.install { windows(helpers: $0, shell: HostShell(), displays: HostDisplays(), pasteboard: pasteboard, settings: HostSettings(), links: links, idle: idle, network: HostConnectivity()) }
++    static func install(activateShell: Bool = false) {
++        let network = windowsNetwork(HostConnectivity())
++        ProcessIsolatedBackend.install { Platform.headless(isolatedHelpers: $0, network: network) }
++        WindowsPlatform.install(over: Platform.current, app: "org.telegram.portable", name: "Telegram", activateShell: activateShell)
++        configureWindows(Platform.current, links: program().map { WindowsLinkHandler(executable: $0, registry: HostRegistry()) })
+     }
+ 
+-    static func inputReceived() { idle.inputReceived() }
++    static func windowsNetwork(_ source: WindowsNetworkSource) -> WindowsNetwork {
++        WindowsNetwork(source: source, address: localAddress)
++    }
+ 
+-    static func windows(helpers: IsolatedBackend = HeadlessIsolatedHelpers(), shell: WindowsShellBus, displays: WindowsDisplaySource, pasteboard: PlatformPasteboard? = nil,
+-                        settings: WindowsSettingsSource? = nil, links: WindowsLinkHandler? = nil, idle: WindowsIdleTime? = nil,
+-                        network: WindowsNetworkSource? = nil) -> PlatformServicing {
+-        let workspace = WindowsWorkspace(shell: shell, base: Platform.headless().workspace)
+-        workspace.linkHandler = links
+-        return Platform.headless(isolatedHelpers: helpers, workspace: workspace, pasteboard: pasteboard, screens: WindowsScreens(source: displays),
+-                                 appearance: settings.map { WindowsAppearanceCenter(source: $0) }, input: idle.map { idle in DesktopInput(host: HostInput { idle.current }) },
+-                                 network: network.map { WindowsNetwork(source: $0, address: localAddress) })
++    static func configureWindows(_ services: PlatformServicing, links: WindowsLinkHandler?) {
++        (services.workspace as? WindowsWorkspace)?.linkHandler = links
++        Screen.copy = WindowsPlatform.copy
++        LoomStandardLibrary.reduceMotionSource = (
++            current: { Platform.current.accessibility.reduceMotion },
++            observe: { Platform.current.accessibility.observeDisplayOptions($0).cancel })
+     }
++
++    static func inputReceived() { WindowsPlatform.inputReceived() }
+     #else
+     static let secrets: PlatformSecrets? = nil
+ 
+@@ -82,7 +85,7 @@ enum ClientServices {
+     }
+ }
+ 
+-#if os(Linux) || os(Windows)
++#if os(Linux)
+ private final class HostInput: DesktopInputHost {
+     let currentEvent: DesktopInputEvent? = nil, mouseLocation = CGPoint.zero, pressedMouseButtons = 0
+     let keyboardLanguages: [String] = [], keyboardLanguage: String? = nil, keyboardSelectionDidChange = Notification.Name("Platform.keyboardSelectionDidChange")
+@@ -94,6 +97,9 @@ private final class HostInput: DesktopInputHost {
+     func postEvent(_ event: DesktopInputEvent, atStart: Bool) {}
+ }
+ 
++#endif
++
++#if os(Linux) || os(Windows)
+ private final class HostObservers {
+     private let lock = NSLock()
+     private var handlers: [UUID: () -> Void] = [:]
+@@ -195,19 +201,6 @@ private final class HostConnectivity: PortalNetworkBus {
+     func onNetworkChange(_ handler: @escaping () -> Void) -> PlatformObservation { Self.observers.add(handler) }
+ }
+ #elseif os(Windows)
+-private final class HostSettings: WindowsSettingsSource {
+-    private static let lock = NSLock()
+-    private static var changed: (() -> Void)?
+-
+-    func currentSettings() -> WindowsSystemSettingsSnapshot { WindowsSystemSettingsSnapshot(appsUseLightTheme: UInt32(exactly: client_light_theme())) }
+-
+-    func observeChanges(_ handler: @escaping () -> Void) -> PlatformObservation {
+-        Self.lock.withLock { Self.changed = handler }
+-        client_theme_watch { HostSettings.lock.withLock { HostSettings.changed }?() }
+-        return PlatformBlockObservation { HostSettings.lock.withLock { HostSettings.changed = nil } }
+-    }
+-}
+-
+ final class HostConnectivity: WindowsNetworkSource {
+     private static let observers = HostObservers()
+ 
+@@ -223,16 +216,6 @@ final class HostConnectivity: WindowsNetworkSource {
+     func observeNetworkChanges(_ handler: @escaping () -> Void) -> PlatformObservation { Self.observers.add(handler) }
+ }
+ 
+-private final class HostShell: WindowsShellBus {
+-    private func open(_ target: String) -> Bool { client_shell_open(Array(target.utf16) + [0]) }
+-
+-    func openURI(_ uri: String) -> Bool { open(uri) }
+-    func openFile(_ path: String) -> Bool { open(path) }
+-    func openFolder(_ folder: String) { _ = open(folder) }
+-    func revealItems(_ paths: [String], inFolder folder: String) -> Bool { false }
+-    func recycle(_ paths: [String], completion: @escaping (Result<[String: String], Error>) -> Void) { completion(.failure(WindowsWorkspaceError.recycleFailed)) }
+-}
+-
+ final class HostRegistry: WindowsRegistryDriver {
+     var hasPackageIdentity: Bool { client_is_packaged() }
+ 
+@@ -249,29 +232,4 @@ final class HostRegistry: WindowsRegistryDriver {
+     func associationsDidChange() { client_associations_changed() }
+ }
+ 
+-private final class HostDisplays: WindowsDisplaySource {
+-    private static let lock = NSLock()
+-    private static var monitors: [WindowsMonitor] = []
+-    private static var changed: (() -> Void)?
+-
+-    func currentMonitors() -> [WindowsMonitor] {
+-        Self.lock.withLock {
+-            Self.monitors = []
+-            loom_displays_list { path, display in
+-                HostDisplays.monitors.append(WindowsMonitor(
+-                    devicePath: String(cString: path),
+-                    bounds: WindowsRect(left: Int(display.left), top: Int(display.top), right: Int(display.right), bottom: Int(display.bottom)),
+-                    workArea: WindowsRect(left: Int(display.work_left), top: Int(display.work_top), right: Int(display.work_right), bottom: Int(display.work_bottom)),
+-                    dpi: Int(display.dpi), refreshRate: Double(display.refresh), isPrimary: display.primary))
+-            }
+-            return Self.monitors
+-        }
+-    }
+-
+-    func observeDisplayChanges(_ handler: @escaping () -> Void) -> PlatformObservation {
+-        Self.changed = handler
+-        loom_displays_observe { HostDisplays.changed?() }
+-        return PlatformBlockObservation { HostDisplays.changed = nil }
+-    }
+-}
+ #endif
+diff --git a/tools/portable-client/Hosts/ClientApp/main.swift b/tools/portable-client/Hosts/ClientApp/main.swift
+index 95eed8886..b2cb312a4 100644
+--- a/tools/portable-client/Hosts/ClientApp/main.swift
++++ b/tools/portable-client/Hosts/ClientApp/main.swift
+@@ -21,6 +21,10 @@ struct ClientOptions {
+     var rest: [String] = []
+     var opensSystemLinks: Bool { root == Self.home && walk == 0 && !rest.contains("--shot") }
+ 
++    func activatesWindowsShell(ownsInstance: Bool) -> Bool {
++        ownsInstance && opensSystemLinks && compiled == nil && !rest.contains("--help")
++    }
++
+     init(_ arguments: [String]) {
+         var values = arguments[...]
+         while let argument = values.popFirst() {
+@@ -56,7 +60,11 @@ if options.rest.contains("--help") {
+     exit(0)
+ }
+ 
++#if os(Windows)
++if options.compiled != nil { ClientServices.install() }
++#else
+ ClientServices.install()
++#endif
+ 
+ client_output_prepare()
+ ClientLabels.useSystemTimeZone()
+@@ -68,6 +76,9 @@ do {
+     }
+     try FileManager.default.createDirectory(atPath: options.root + "/logs", withIntermediateDirectories: true)
+     if !options.rest.contains("--shot"), ClientInstance.hand(options.links, in: options.root) { exit(0) }
++    #if os(Windows)
++    ClientServices.install(activateShell: options.activatesWindowsShell(ownsInstance: client_instance_is_primary()))
++    #endif
+     Logger.setSharedLogger(Logger(rootPath: options.root, basePath: options.root + "/logs"))
+     Logger.shared.logToConsole = false
+     Logger.shared.logToFile = true
+diff --git a/tools/portable-client/Hosts/ClientAppTests/ClientMediaKeysTests.swift b/tools/portable-client/Hosts/ClientAppTests/ClientMediaKeysTests.swift
+new file mode 100644
+index 000000000..93ef50659
+--- /dev/null
++++ b/tools/portable-client/Hosts/ClientAppTests/ClientMediaKeysTests.swift
+@@ -0,0 +1,125 @@
++@testable import ClientApp
++import PlatformServices
++import XCTest
++
++final class ClientMediaKeysTests: XCTestCase {
++    private final class Player: ClientMediaKeysPlayback {
++        var mediaKeyState: PlatformNowPlaying.State?
++        var duration = 20.0
++        var position = 3.0
++        var toggles = 0
++        var seeks: [Double] = []
++        var changed: () -> Void = {}
++
++        func toggle() {
++            toggles += 1
++            mediaKeyState = mediaKeyState == .playing ? .paused : .playing
++            changed()
++        }
++
++        func seek(_ share: Double) {
++            seeks.append(share)
++            position = duration * share
++            changed()
++        }
++    }
++
++    private final class Controls: PlatformMediaControls {
++        var item: PlatformNowPlaying?
++        var available: PlatformMediaCommands = []
++        var callbacks: [(PlatformMediaCommand) -> Bool] = []
++        var cancellations = 0
++
++        func publish(_ item: PlatformNowPlaying?) { self.item = item }
++        func setAvailable(_ commands: PlatformMediaCommands) { available = commands }
++        func observeCommands(_ handler: @escaping (PlatformMediaCommand) -> Bool) -> PlatformObservation {
++            callbacks.append(handler)
++            return PlatformBlockObservation { [weak self] in self?.cancellations += 1 }
++        }
++    }
++
++    func testMediaKeysPublishAndControlOnlyActivePlayback() throws {
++        let controls = MemoryMediaControls(), keys = ClientMediaKeys(controls), player = Player()
++        player.changed = { [weak player, weak keys] in keys?.update(player, isAudio: true) }
++        keys.update(player, isAudio: true)
++        XCTAssertNil(controls.item)
++        XCTAssertEqual(controls.handlers.count, 0)
++        XCTAssertFalse(controls.send(.pause))
++
++        player.mediaKeyState = .playing
++        keys.update(player, isAudio: true)
++        let nowPlaying = try XCTUnwrap(controls.item)
++        XCTAssertEqual(nowPlaying.title, "Telegram")
++        XCTAssertEqual(nowPlaying.kind, .audio)
++        XCTAssertEqual(nowPlaying.state, .playing)
++        XCTAssertEqual(nowPlaying.duration, 20)
++        XCTAssertEqual(nowPlaying.elapsed, 3)
++        XCTAssertEqual(controls.handlers.count, 1)
++        XCTAssertEqual(controls.available, [.seek])
++        XCTAssertTrue(controls.send(.play))
++        XCTAssertEqual(player.toggles, 0)
++        XCTAssertTrue(controls.send(.pause))
++        XCTAssertTrue(controls.send(.pause))
++        XCTAssertEqual(player.toggles, 1)
++        XCTAssertEqual(controls.item?.state, .paused)
++        XCTAssertFalse(controls.send(.nextTrack))
++        XCTAssertFalse(controls.send(.previousTrack))
++        XCTAssertFalse(controls.send(.seek(.nan)))
++        XCTAssertTrue(controls.send(.seek(15)))
++        XCTAssertEqual(player.seeks, [0.75])
++        XCTAssertEqual(controls.item?.elapsed, 15)
++        XCTAssertTrue(controls.send(.togglePlayPause))
++        XCTAssertEqual(player.toggles, 2)
++        XCTAssertEqual(controls.item?.state, .playing)
++        XCTAssertTrue(controls.send(.play))
++        XCTAssertEqual(controls.handlers.count, 1)
++        keys.clear()
++        XCTAssertNil(controls.item)
++        XCTAssertEqual(controls.handlers.count, 0)
++        XCTAssertFalse(controls.send(.pause))
++    }
++
++    func testStaleCallbacksCannotChangeReplacementOrDisposedPlayer() {
++        let controls = Controls(), first = Player(), second = Player()
++        var keys: ClientMediaKeys? = ClientMediaKeys(controls)
++        first.mediaKeyState = .playing
++        second.mediaKeyState = .playing
++        keys?.update(first, isAudio: true)
++        let stale = controls.callbacks[0]
++        keys?.update(second, isAudio: false)
++        XCTAssertEqual(controls.cancellations, 1)
++        XCTAssertEqual(controls.callbacks.count, 2)
++        XCTAssertEqual(controls.item?.kind, .video)
++        XCTAssertFalse(stale(.pause))
++        XCTAssertEqual(first.toggles, 0)
++        XCTAssertEqual(second.toggles, 0)
++        let active = controls.callbacks[1]
++        XCTAssertTrue(active(.pause))
++        XCTAssertEqual(second.toggles, 1)
++        keys = nil
++        XCTAssertEqual(controls.cancellations, 2)
++        XCTAssertNil(controls.item)
++        XCTAssertFalse(active(.play))
++        XCTAssertEqual(second.toggles, 1)
++    }
++
++    func testUnknownDurationDoesNotOfferSeekingAndFetchingClearsControls() {
++        let controls = MemoryMediaControls(), keys = ClientMediaKeys(controls), player = Player()
++        player.mediaKeyState = .playing
++        player.duration = 0
++        keys.update(player, isAudio: true)
++        XCTAssertNotNil(controls.item)
++        XCTAssertEqual(controls.available, [])
++        XCTAssertFalse(controls.send(.seek(10)))
++        player.duration = 10
++        keys.update(player, isAudio: true)
++        XCTAssertEqual(controls.available, [.seek])
++        XCTAssertTrue(controls.send(.seek(100)))
++        XCTAssertEqual(player.seeks, [1])
++        player.mediaKeyState = nil
++        keys.update(player, isAudio: true)
++        XCTAssertNil(controls.item)
++        XCTAssertEqual(controls.handlers.count, 0)
++        XCTAssertFalse(controls.send(.play))
++    }
++}
+diff --git a/tools/portable-client/Hosts/ClientAppTests/ClientRouteTests.swift b/tools/portable-client/Hosts/ClientAppTests/ClientRouteTests.swift
+index c044fb5c5..9c4e1fff1 100644
+--- a/tools/portable-client/Hosts/ClientAppTests/ClientRouteTests.swift
++++ b/tools/portable-client/Hosts/ClientAppTests/ClientRouteTests.swift
+@@ -96,6 +96,17 @@ final class ClientRouteTests: XCTestCase {
+         XCTAssertTrue(options.sample)
+     }
+ 
++    func testOnlyTheUsualInteractiveOwnerActivatesTheWindowsShell() {
++        for arguments in [[], ["--production"], ["--", "tg://resolve?domain=example"]] {
++            XCTAssertTrue(ClientOptions(arguments).activatesWindowsShell(ownsInstance: true))
++            XCTAssertFalse(ClientOptions(arguments).activatesWindowsShell(ownsInstance: false))
++        }
++        for arguments in [["--help"], ["--compile", "fixture"], ["--sample"], ["--root", "other"], ["--walk", "2"], ["--shot", "sample.png"]] {
++            XCTAssertFalse(ClientOptions(arguments).activatesWindowsShell(ownsInstance: true))
++            XCTAssertFalse(ClientOptions(arguments).activatesWindowsShell(ownsInstance: false))
++        }
++    }
++
+     func testOnlyAClientWithItsUsualFolderOpensTheLinksOfTheSystem() {
+         for arguments in [[], ["--production"], ["--theme", "Night"], ["--", "tg://resolve?domain=durov"]] { XCTAssertTrue(ClientOptions(arguments).opensSystemLinks, "\(arguments)") }
+         for arguments in [["--sample"], ["--root", "folder"], ["--walk", "3"], ["--shot", "a.png"]] { XCTAssertFalse(ClientOptions(arguments).opensSystemLinks, "\(arguments)") }
+diff --git a/tools/portable-client/Hosts/ClientAppTests/ClientServicesTests.swift b/tools/portable-client/Hosts/ClientAppTests/ClientServicesTests.swift
+index cb15e128f..658999f54 100644
+--- a/tools/portable-client/Hosts/ClientAppTests/ClientServicesTests.swift
++++ b/tools/portable-client/Hosts/ClientAppTests/ClientServicesTests.swift
+@@ -5,7 +5,11 @@ import XCTest
+ #if os(Linux)
+ import PlatformLinux
+ #elseif os(Windows)
++@testable import WindowsClipboard
++@testable import class WindowsClipboard.WindowsScreens
++@testable import ClientSession
+ import PlatformWindows
++import SwiftSignalKit
+ import WinSDK
+ #endif
+ 
+@@ -122,6 +126,171 @@ final class ClientServicesTests: XCTestCase {
+         XCTAssertTrue(paths.wait(self) { $0 == .unknown })
+     }
+     #elseif os(Windows)
++    func testWindowsInstallUsesSharedPlatformServices() {
++        ClientServices.install()
++        let services = Platform.current
++        XCTAssertTrue(services is WindowsPlatform)
++        XCTAssertTrue(services.mediaControls is WindowsMediaControls)
++        XCTAssertTrue(services.location is WindowsLocation)
++        XCTAssertTrue(services.capturePermissions is WindowsCapturePermissions)
++        XCTAssertTrue(services.secrets is WindowsSecrets)
++        XCTAssertTrue(ClientServices.secrets === services.secrets)
++        XCTAssertTrue(services.power is WindowsPower)
++        XCTAssertTrue(services.network is WindowsNetwork)
++        XCTAssertTrue(services.memoryPressure is WindowsMemoryPressure)
++        XCTAssertTrue(services.processUsage is WindowsProcessUsage)
++        XCTAssertTrue(services.application is WindowsHostApplication)
++        XCTAssertTrue(services.workspace is PlatformWindows.WindowsWorkspace)
++        XCTAssertTrue(services.screens is WindowsScreens)
++        XCTAssertTrue(services.accessibility is WindowsAccessibility)
++        XCTAssertFalse(services.filePanels is WindowsFilePanels)
++        XCTAssertFalse(services.notifications is WindowsNotificationCenter)
++    }
++
++    func testOnlyThePrimaryShellAttachesTheProvidersWithoutWriting() {
++        for active in [false, true] {
++            let base = Platform.headless(), bus = QuietToastBus(), tray = QuietTray()
++            let pictures = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
++            var modes: [Bool] = [], taskbars = 0, badges: [WindowsBadgeNotification] = []
++            let shell = WindowsShellServices(active: active, desktop: false, connect: { clear in
++                modes.append(clear)
++                return WindowsNotificationCenter(bus: bus, pictures: pictures, clearPrevious: clear ? .onInstall : .onFirstPost, isolate: { $0() }, deliver: { $0() })
++            }, taskbar: {
++                taskbars += 1
++                return Taskbar(badge: WindowsTaskbarBadge(badgeUpdater: { value, done in badges.append(value); done(true) }), flash: { _ in XCTFail("unexpected flash") })
++            })
++            let platform = WindowsPlatform(NativeOwner(), notifications: shell.notifications, tray: tray, taskbar: shell.taskbar, base: base, initializeBadge: shell.initializeBadge)
++            XCTAssertEqual(modes, active ? [false] : [])
++            XCTAssertEqual(taskbars, active ? 1 : 0)
++            XCTAssertEqual(bus.observers, active ? 1 : 0)
++            XCTAssertEqual(bus.writes, 0)
++            XCTAssertTrue(badges.isEmpty)
++            XCTAssertEqual(tray.observers, 0)
++            XCTAssertTrue(tray.added.isEmpty)
++            let item = platform.application.makeStatusItem()
++            XCTAssertTrue(item is WindowsStatusItem)
++            XCTAssertEqual(tray.added, [1])
++            item?.remove()
++            XCTAssertEqual(tray.removed, [1])
++            platform.application.dockBadgeLabel = "7"
++            XCTAssertEqual(platform.application.dockBadgeLabel, "7")
++            platform.application.dockBadgeLabel = nil
++            XCTAssertNil(platform.application.dockBadgeLabel)
++            XCTAssertEqual(badges, active ? [.update(xml: "<badge value=\"7\"/>"), .clear] : [])
++            if let provider = shell.notifications {
++                XCTAssertTrue(platform.notifications === provider)
++                XCTAssertTrue(provider is WindowsNotificationCenter)
++            } else {
++                XCTAssertTrue(platform.notifications === base.notifications)
++            }
++        }
++    }
++
++    func testTheInstalledWorkspaceDeliversSleepAndWake() {
++        let bus = SessionBus()
++        let services = ClientServices.windows(shell: Shell(), displays: Displays(), sessionBus: bus)
++        let presence = ClientPresence(ask: { $0(0) }, wait: { _, _ in NSObject() })
++        var active = true
++        presence.followSleep(services.workspace, active: { active })
++        presence.activate(true)
++        let slept = expectation(description: "sleep reaches presence")
++        let woke = expectation(description: "wake reaches presence")
++        var values: [Bool] = []
++        let watching = presence.changes.start(next: { used in
++            values.append(used)
++            if values == [true, false] { slept.fulfill() }
++            if values == [true, false, true] { woke.fulfill() }
++        })
++        defer { watching.dispose() }
++        bus.send(.suspend)
++        wait(for: [slept], timeout: 5)
++        presence.activate(true)
++        XCTAssertFalse(presence.isUsed)
++        bus.send(.resume)
++        wait(for: [woke], timeout: 5)
++        active = false
++        let resumedWithoutFocus = expectation(description: "background resume stays offline")
++        let watchingWake = services.workspace.observe(.didWake) { resumedWithoutFocus.fulfill() }
++        defer { watchingWake.cancel() }
++        bus.send(.suspend)
++        bus.send(.resume)
++        wait(for: [resumedWithoutFocus], timeout: 5)
++        XCTAssertFalse(presence.isUsed)
++    }
++
++    func testAnIdleReplyBeforeSleepCannotMarkTheWakingWindowUsed() {
++        let bus = SessionBus()
++        let services = ClientServices.windows(shell: Shell(), displays: Displays(), sessionBus: bus)
++        var replies: [(TimeInterval) -> Void] = []
++        let presence = ClientPresence(ask: { replies.append($0) }, wait: { _, _ in NSObject() })
++        presence.followSleep(services.workspace, active: { true })
++        presence.activate(true)
++        let woke = expectation(description: "a new idle request after wake")
++        let watching = services.workspace.observe(.didWake) { woke.fulfill() }
++        defer { watching.cancel() }
++        bus.send(.suspend)
++        bus.send(.resume)
++        wait(for: [woke], timeout: 5)
++        XCTAssertEqual(replies.count, 2)
++        guard replies.count == 2 else { return }
++        replies[0](0)
++        XCTAssertFalse(presence.isUsed)
++        replies[1](600)
++        XCTAssertFalse(presence.isUsed)
++    }
++
++    func testWindowsStorageKeyMigratesAndRestartsWithoutChangingTheKey() throws {
++        let files = FileManager.default
++        let root = files.temporaryDirectory.appendingPathComponent("client-windows-secrets-" + UUID().uuidString)
++        let data = root.appendingPathComponent("data"), folder = root.appendingPathComponent("secrets")
++        let pointer = data.appendingPathComponent("storage.key")
++        try files.createDirectory(at: data, withIntermediateDirectories: true)
++        defer { try? files.removeItem(at: root) }
++        let legacy = try ClientStorageKey.load(root: data.path)
++        let oldBytes = try Data(contentsOf: pointer)
++        let store = WindowsSecrets(folder: folder, protection: HostDataProtection())
++        let services = ClientServices.windows(shell: Shell(), displays: Displays(), secrets: store)
++        XCTAssertTrue(services.secrets === store)
++        let migrated = try ClientStorageKey.load(root: data.path, secrets: services.secrets)
++        XCTAssertEqual(migrated, legacy)
++        let kept = try Data(contentsOf: pointer)
++        XCTAssertNotEqual(kept, oldBytes)
++        let accounts = try store.accounts(service: ClientStorageKey.service)
++        XCTAssertEqual(accounts.count, 1)
++        let account = try XCTUnwrap(accounts.first)
++        let record = try XCTUnwrap(try store.read(service: ClientStorageKey.service, account: account))
++        XCTAssertEqual(try JSONDecoder().decode(ClientStorageKey.self, from: record), legacy)
++        let file = try XCTUnwrap(try files.contentsOfDirectory(at: folder, includingPropertiesForKeys: nil).first)
++        let saved = try Data(contentsOf: file)
++        let encoded = try XCTUnwrap(PropertyListSerialization.propertyList(from: saved, format: nil) as? [String: Any])
++        let encrypted = try XCTUnwrap(encoded["secret"] as? Data)
++        XCTAssertNotEqual(encrypted, record)
++        XCTAssertNil(try? JSONDecoder().decode(ClientStorageKey.self, from: encrypted))
++        XCTAssertNil(HostDataProtection().unprotect(encrypted, entropy: Data()))
++        let restarted = WindowsSecrets(folder: folder, protection: HostDataProtection())
++        XCTAssertEqual(try ClientStorageKey.load(root: data.path, secrets: restarted), legacy)
++        var damaged = encoded
++        damaged["secret"] = Data([0, 1, 2])
++        try PropertyListSerialization.data(fromPropertyList: damaged, format: .binary, options: 0).write(to: file)
++        XCTAssertThrowsError(try ClientStorageKey.load(root: data.path, secrets: restarted))
++        XCTAssertEqual(try Data(contentsOf: pointer), kept)
++        try saved.write(to: file)
++        let broken = root.appendingPathComponent("broken")
++        try files.createDirectory(at: broken, withIntermediateDirectories: true)
++        let brokenPointer = broken.appendingPathComponent("storage.key"), bytes = Data([0, 1, 2])
++        try bytes.write(to: brokenPointer)
++        XCTAssertThrowsError(try ClientStorageKey.load(root: broken.path, secrets: restarted))
++        XCTAssertEqual(try Data(contentsOf: brokenPointer), bytes)
++        let fresh = root.appendingPathComponent("fresh")
++        try files.createDirectory(at: fresh, withIntermediateDirectories: true)
++        let second = try ClientStorageKey.load(root: fresh.path, secrets: restarted)
++        XCTAssertNotEqual(second, legacy)
++        XCTAssertEqual(try ClientStorageKey.load(root: fresh.path, secrets: restarted), second)
++        try restarted.remove(service: ClientStorageKey.service, account: account)
++        XCTAssertThrowsError(try ClientStorageKey.load(root: data.path, secrets: restarted))
++        XCTAssertEqual(try Data(contentsOf: pointer), kept)
++    }
++
+     func testLinksAndFilesOpenThroughTheShellAfterInstall() throws {
+         let shell = Shell()
+         Platform.install(ClientServices.windows(shell: shell, displays: Displays()))
+@@ -169,6 +338,15 @@ final class ClientServicesTests: XCTestCase {
+         XCTAssertEqual(ClientServices.windows(shell: Shell(), displays: Displays(), idle: idle).input.idleTime, 4.2)
+     }
+ 
++    func testWindowsPlatformKeepsTheClientNetworkProvider() {
++        let source = NetworkSource()
++        let services = ClientServices.windows(shell: Shell(), displays: Displays(), network: source)
++        let paths = Paths(services.network)
++        XCTAssertTrue(paths.wait(self) { !$0.isConnected && $0.isMetered })
++        source.update(WindowsNetworkState(connectivity: .ipv4Internet, cost: []))
++        XCTAssertTrue(paths.wait(self) { $0.isConnected && !$0.isMetered })
++    }
++
+     func testTheStateOfTheNetworkComesFromWindows() throws {
+         let host = HostConnectivity()
+         guard let state = host.currentNetworkState() else { throw XCTSkip("this Windows doesn't say how it is connected") }
+@@ -179,6 +357,26 @@ final class ClientServicesTests: XCTestCase {
+     #endif
+ }
+ 
++#if os(Windows)
++extension ClientServices {
++    static func windows(helpers: IsolatedBackend = HeadlessIsolatedHelpers(), shell: WindowsShellBus, displays: WindowsDisplaySource? = nil, pasteboard: PlatformPasteboard? = nil,
++                        settings: WindowsSettingsSource? = nil, links: WindowsLinkHandler? = nil, idle: WindowsIdleTime? = nil,
++                        network: WindowsNetworkSource? = nil, secrets: PlatformSecrets? = nil, tray: TrayOwner? = nil, sessionBus: WindowsSessionBus = HostSessionEvents(),
++                        processShell: WindowsProcessShell? = nil) -> PlatformServicing {
++        let workspace = WindowsWorkspace(shell: shell, events: WindowsSessionEvents(bus: sessionBus, deliver: WindowsPlatform.onMain), base: Platform.headless().workspace,
++                                         processShell: processShell, deliver: WindowsPlatform.onMain)
++        let screens: PlatformScreens = displays.map { PlatformWindows.WindowsScreens(source: $0) as PlatformScreens } ?? WindowsScreens()
++        let appearance = settings.map { WindowsAppearanceCenter(source: $0, deliver: WindowsPlatform.onMain) }
++        let connectivity = network.map(ClientServices.windowsNetwork)
++        let base = Platform.headless(isolatedHelpers: helpers, workspace: workspace, pasteboard: pasteboard, screens: screens, appearance: appearance, network: connectivity)
++        let platform = WindowsPlatform(NativeOwner(), idle: idle.map { idle in { idle.current } }, tray: tray, appearance: appearance, secrets: secrets, base: base,
++                               workspace: workspace, screens: screens, pasteboard: base.pasteboard, filePanels: base.filePanels, network: connectivity)
++        ClientServices.configureWindows(platform, links: links)
++        return platform
++    }
++}
++#endif
++
+ #if os(Linux) || os(Windows)
+ private final class Paths {
+     private let queue = DispatchQueue(label: "paths")
+@@ -332,6 +530,59 @@ private final class Daemon: DesktopNotificationBus {
+     }
+ }
+ #elseif os(Windows)
++private final class QuietTray: TrayOwner {
++    private(set) var observers = 0, added: [UInt32] = [], removed: [UInt32] = []
++    func observe(_ handler: @escaping (TrayNotice) -> Void) -> PlatformObservation? {
++        observers += 1
++        return PlatformBlockObservation {}
++    }
++    func add(id: UInt32, icon: String?, tooltip: String, entries: [TrayEntry]) -> Bool { added.append(id); return true }
++    func modify(id: UInt32, icon: String?, tooltip: String, entries: [TrayEntry]) -> Bool { true }
++    func remove(id: UInt32) { removed.append(id) }
++}
++
++private final class QuietToastBus: WindowsToastBus {
++    let setting = WindowsToastSetting.enabled
++    private(set) var observers = 0, writes = 0
++    func observe(_ activated: @escaping (String, String?) -> Void) -> PlatformObservation {
++        observers += 1
++        return PlatformBlockObservation {}
++    }
++    func shownTags(in group: String) throws -> Set<String> { [] }
++    func show(_ toast: WindowsToast) throws { writes += 1 }
++    func remove(tag: String, group: String) { writes += 1 }
++    func removeAll() { writes += 1 }
++}
++
++private final class NetworkSource: WindowsNetworkSource {
++    private let lock = NSLock()
++    private var state = WindowsNetworkState(connectivity: [], cost: .fixed)
++    private var changed: (() -> Void)?
++
++    func currentNetworkState() -> WindowsNetworkState? { lock.withLock { state } }
++
++    func observeNetworkChanges(_ handler: @escaping () -> Void) -> PlatformObservation {
++        lock.withLock { changed = handler }
++        return PlatformBlockObservation { [weak self] in self?.lock.withLock { self?.changed = nil } }
++    }
++
++    func update(_ next: WindowsNetworkState) {
++        let handler = lock.withLock { state = next; return changed }
++        handler?()
++    }
++}
++
++private final class SessionBus: WindowsSessionBus {
++    private var handler: ((WindowsSessionSignal, @escaping () -> Void) -> Void)?
++
++    func observe(_ handler: @escaping (WindowsSessionSignal, @escaping () -> Void) -> Void) -> PlatformObservation {
++        self.handler = handler
++        return PlatformBlockObservation { [weak self] in self?.handler = nil }
++    }
++
++    func send(_ signal: WindowsSessionSignal) { handler?(signal, {}) }
++}
++
+ final class Shell: WindowsShellBus {
+     private(set) var opened: [String] = []
+ 
+diff --git a/tools/portable-client/Hosts/ClientAppTests/ClientThemeTests.swift b/tools/portable-client/Hosts/ClientAppTests/ClientThemeTests.swift
+index 04a6939d8..90962817f 100644
+--- a/tools/portable-client/Hosts/ClientAppTests/ClientThemeTests.swift
++++ b/tools/portable-client/Hosts/ClientAppTests/ClientThemeTests.swift
+@@ -5,6 +5,7 @@ import XCTest
+ #if os(Linux)
+ import PlatformLinux
+ #elseif os(Windows)
++import LoomCore
+ import PlatformWindows
+ #endif
+ 
+@@ -62,6 +63,35 @@ final class ClientThemeTests: XCTestCase {
+         XCTAssertEqual(Screen.theme, "Night")
+     }
+ 
++    #if os(Windows)
++    func testWindowsAnimationSettingsReachLoomAndCanStopBeingObserved() throws {
++        let saved = LoomStandardLibrary.reduceMotionSource, previous = LoomStandardLibrary.reduceMotionOverride
++        defer {
++            LoomStandardLibrary.reduceMotionSource = saved
++            LoomStandardLibrary.reduceMotionOverride = previous
++        }
++        LoomStandardLibrary.reduceMotionSource = nil
++        LoomStandardLibrary.reduceMotionOverride = nil
++        let settings = Settings()
++        Platform.install(ClientServices.windows(shell: Shell(), displays: Displays(), settings: settings))
++        let source = try XCTUnwrap(LoomStandardLibrary.reduceMotionSource)
++        XCTAssertFalse(LoomStandardLibrary.reduceMotion)
++        let changed = expectation(description: "Windows stopped playing animations")
++        var changes = 0
++        let stop = source.observe {
++            changes += 1
++            if changes == 1 { changed.fulfill() }
++        }
++        settings.animate(false)
++        wait(for: [changed], timeout: 5)
++        XCTAssertTrue(LoomStandardLibrary.reduceMotion)
++        stop()
++        settings.animate(true)
++        XCTAssertFalse(LoomStandardLibrary.reduceMotion)
++        XCTAssertEqual(changes, 1)
++    }
++    #endif
++
+     #if os(Linux) || os(Windows)
+     func testTheSystemSettingsReachTheTheme() {
+         let settings = Settings()
+@@ -113,15 +143,21 @@ private final class Settings: PortalAppearanceBus {
+ #elseif os(Windows)
+ private final class Settings: WindowsSettingsSource {
+     private var light: UInt32 = 1
++    private var animation = true
+     private var changed: (() -> Void)?
+ 
+-    func currentSettings() -> WindowsSystemSettingsSnapshot { WindowsSystemSettingsSnapshot(appsUseLightTheme: light) }
++    func currentSettings() -> WindowsSystemSettingsSnapshot { WindowsSystemSettingsSnapshot(appsUseLightTheme: light, clientAreaAnimation: animation) }
+ 
+     func observeChanges(_ handler: @escaping () -> Void) -> PlatformObservation {
+         changed = handler
+         return PlatformBlockObservation({})
+     }
+ 
++    func animate(_ enabled: Bool) {
++        animation = enabled
++        changed?()
++    }
++
+     func darken() {
+         light = 0
+         changed?()
+diff --git a/tools/portable-client/Hosts/ClientSession/ClientStorage.swift b/tools/portable-client/Hosts/ClientSession/ClientStorage.swift
+index 6b963ea1b..2488ba9ae 100644
+--- a/tools/portable-client/Hosts/ClientSession/ClientStorage.swift
++++ b/tools/portable-client/Hosts/ClientSession/ClientStorage.swift
+@@ -26,7 +26,11 @@ struct ClientStorageKey: Codable, Equatable {
+             } catch PlatformSecretsError.cancelled {
+                 throw ClientSessionError("the system keyring is locked, unlock it and start again")
+             } catch {
++                #if os(Windows)
++                warn("The Windows secret store can't keep the storage key (\(error)), so \(url.path) uses DPAPI directly")
++                #else
+                 warn("The system keyring can't keep the storage key (\(error)), so \(url.path) holds it unprotected")
++                #endif
+             }
+             try write(made, to: url)
+             return made
+@@ -41,7 +45,11 @@ struct ClientStorageKey: Codable, Equatable {
+                 try key.keep(in: secrets, url: url)
+             }
+         } catch {
++            #if os(Windows)
++            warn("The storage key stays protected by DPAPI in \(url.path), the Windows secret store didn't take it (\(error))")
++            #else
+             warn("The storage key stays unprotected in \(url.path), the system keyring didn't take it (\(error))")
++            #endif
+         }
+         return key
+     }
+diff --git a/tools/portable-client/Package.swift b/tools/portable-client/Package.swift
+index 79129f153..ebdffd120 100644
+--- a/tools/portable-client/Package.swift
++++ b/tools/portable-client/Package.swift
+@@ -254,7 +254,7 @@ let package = Package(
+                 "LoomCore", "LoomCompiler", "ImageDecodeIsolated", "MediaPlayback", "IsolatedProcess", "PlatformServices", "TelegramLinks", linux, windows,
+             ],
+             path: "Sources/ClientApp",
+-            swiftSettings: portable + [.define("LOOM_CAPTURE"), .define("LOOM_PLATFORM_SERVICES", .when(platforms: [.windows]))],
++            swiftSettings: portable + [.define("LOOM_CAPTURE")],
+             linkerSettings: [
+                 .unsafeFlags(["-L", hostLibrary] + hostLink.flatMap { ["-Xlinker", $0] }), .linkedLibrary("loom_gpui"),
+                 .unsafeFlags(["-Xlinker", "/SUBSYSTEM:WINDOWS", "-Xlinker", "/ENTRY:mainCRTStartup"], .when(platforms: [.windows], configuration: .release)),
+@@ -262,10 +262,21 @@ let package = Package(
+         ),
+         .testTarget(
+             name: "ClientAppTests",
+-            dependencies: ["ClientApp", "ClientTestSupport", "ClientPlatform", "ImageDecodeIsolated", "IsolatedProcess", "LoomCompiler", "LoomCore", "MediaPlayback", "PlatformServices", "Postbox", "SwiftSignalKit", "TelegramCore", "PortableFoundation", linux, windows],
++            dependencies: ["ClientApp", "ClientSession", "ClientTestSupport", "ClientPlatform", "ImageDecodeIsolated", "IsolatedProcess", "LoomCompiler", "LoomCore", "MediaPlayback", "PlatformServices", "Postbox", "SwiftSignalKit", "TelegramCore", "PortableFoundation", linux, windows],
+             path: "Sources/ClientAppTests",
+             swiftSettings: portable
+         ),
+     ],
+     cxxLanguageStandard: .cxx20
+ )
++
++#if os(Windows)
++package.targets += [
++    service("HostInput", ["CLoomHost", "PlatformServices"]),
++    .target(name: "WindowsClipboard", dependencies: ["CLoomHost", "HostInput", "IsolatedProcess", "PlatformServices", "PlatformWindows"],
++            path: "Sources/WindowsClipboard", swiftSettings: [.swiftLanguageMode(.v5), .define("LOOM_PLATFORM_SERVICES")]),
++]
++for target in package.targets where ["ClientApp", "ClientAppTests"].contains(target.name) {
++    target.dependencies.append("WindowsClipboard")
++}
++#endif
+diff --git a/tools/portable-client/Patches/client.patch b/tools/portable-client/Patches/client.patch
+index 017e332c3..a0cd06a8f 100644
+--- a/tools/portable-client/Patches/client.patch
++++ b/tools/portable-client/Patches/client.patch
+@@ -12,7 +12,19 @@
+  uint32_t loom_image_frame_count(uint32_t id);
+  bool loom_image_read(uint32_t id, LoomMaskBuffer bgra);
+  static inline bool loom_image_copy(uint32_t id, uint8_t *_Nonnull data, size_t length) {
+-@@ -504,6 +509,7 @@
++@@ -374,6 +379,11 @@
++ void loom_transport_clear(void);
++ LoomNetwork loom_network_state(void);
++ void loom_network_observe(void (*_Nonnull changed)(void));
+++void loom_power_observe(void (*_Nonnull changed)(void));
+++void loom_power_stop(void);
+++bool loom_memory_low(void);
+++void loom_memory_observe(void (*_Nonnull low)(void));
+++void loom_memory_stop(void);
++ int32_t loom_capability_access(const char *_Nonnull name);
++ void loom_capability_request(uint32_t id, const char *_Nonnull name, void (*_Nonnull reply)(uint32_t id, int32_t status));
++ void loom_location_access(uint32_t id, void (*_Nonnull reply)(uint32_t id, int32_t status));
++@@ -504,6 +514,7 @@
+  void loom_monitors_list(void (*_Nonnull monitor)(const char *_Nonnull name, LoomMonitor monitor));
+  void loom_input_observe(void (*_Nonnull received)(void));
+  int64_t loom_idle_mutter(void);
+@@ -20,7 +32,7 @@
+  int64_t loom_idle_screen_saver(void);
+  void loom_power_observe(uint64_t id, void (*_Nonnull changed)(uint64_t id, bool known, bool present, double percentage));
+  void loom_power_stop(void);
+-@@ -560,5 +566,9 @@
++@@ -560,5 +571,9 @@
+  void loom_host_open_url(const char *_Nonnull url);
+  void loom_host_quit(void);
+  bool loom_host_lifecycle(void);
+@@ -2181,6 +2193,245 @@
+              return account.network.requestWithAdditionalInfo(Api.functions.messages.getWebPagePreview(flags: 0, message: urls.joined(separator: " "), entities: nil), info: .progress)
+              |> `catch` { _ -> Signal<NetworkRequestResult<Api.messages.WebPagePreview>, NoError> in
+                  return .single(.result(.webPagePreview(.init(media: .messageMediaEmpty, chats: [], users: []))))
++--- a/Sources/WindowsClipboard/HostObservers.swift
+++++ b/Sources/WindowsClipboard/HostObservers.swift
++@@ -4,16 +4,28 @@
++ 
++ final class HostObservers {
++     private let lock = NSLock()
+++    private let start: () -> Void
+++    private let stop: () -> Void
++     private var lastID = 0
++     private var handlers: [Int: () -> Void] = [:]
++ 
+++    init(start: @escaping () -> Void = {}, stop: @escaping () -> Void = {}) {
+++        (self.start, self.stop) = (start, stop)
+++    }
+++
++     func add(_ handler: @escaping () -> Void) -> PlatformObservation {
++         let id = lock.withLock { () -> Int in
+++            if handlers.isEmpty { start() }
++             lastID += 1
++             handlers[lastID] = handler
++             return lastID
++         }
++-        return PlatformBlockObservation { self.lock.withLock { self.handlers[id] = nil } }
+++        return PlatformBlockObservation { [self] in
+++            lock.withLock {
+++                handlers[id] = nil
+++                if handlers.isEmpty { stop() }
+++            }
+++        }
++     }
++ 
++     func notify() {
++--- a/Sources/WindowsClipboard/HostResources.swift
+++++ b/Sources/WindowsClipboard/HostResources.swift
++@@ -0,0 +1,52 @@
+++#if os(Windows) && LOOM_PLATFORM_SERVICES
+++import CLoomHost
+++import Foundation
+++import PlatformServices
+++import PlatformWindows
+++import WinSDK
+++
+++private extension HostObservers {
+++    func notifyLater() {
+++        DispatchQueue.global(qos: .utility).async { [self] in
+++            notify()
+++            loom_host_signal()
+++        }
+++    }
+++}
+++
+++final class HostPower: WindowsPowerSource {
+++    private static let observers: HostObservers = HostObservers(start: { loom_power_observe { HostPower.observers.notifyLater() } }, stop: { loom_power_stop() })
+++
+++    func currentPowerStatus() -> WindowsPowerStatus? {
+++        defer { loom_host_signal() }
+++        var status = SYSTEM_POWER_STATUS()
+++        guard GetSystemPowerStatus(&status) else { return nil }
+++        return WindowsPowerStatus(batteryFlag: status.BatteryFlag, batteryLifePercent: status.BatteryLifePercent)
+++    }
+++
+++    func observePowerChanges(_ handler: @escaping () -> Void) -> PlatformObservation {
+++        defer { loom_host_signal() }
+++        return Self.observers.add(handler)
+++    }
+++}
+++
+++final class HostMemory: WindowsMemorySource {
+++    private static let observers: HostObservers = HostObservers(start: { loom_memory_observe { HostMemory.observers.notifyLater() } }, stop: { loom_memory_stop() })
+++
+++    func currentMemoryStatus() -> WindowsMemoryStatus? {
+++        var status = MEMORYSTATUSEX()
+++        status.dwLength = DWORD(MemoryLayout<MEMORYSTATUSEX>.size)
+++        guard GlobalMemoryStatusEx(&status) else { return nil }
+++        return WindowsMemoryStatus(isPhysicalMemoryLow: loom_memory_low(), availableCommit: status.ullAvailPageFile, commitLimit: status.ullTotalPageFile)
+++    }
+++
+++    func observeLowMemory(_ handler: @escaping () -> Void) -> PlatformObservation { Self.observers.add(handler) }
+++
+++    static func repeating(_ read: @escaping () -> Void) -> PlatformObservation {
+++        PlatformBlockObservation.repeating(every: 10) {
+++            read()
+++            loom_host_signal()
+++        }
+++    }
+++}
+++#endif
++--- a/Sources/WindowsClipboard/WindowsPlatform.swift
+++++ b/Sources/WindowsClipboard/WindowsPlatform.swift
++@@ -22,6 +22,8 @@
++     public let mediaControls: PlatformMediaControls
++     public let input: PlatformInput
++     public let network: PlatformNetwork
+++    public let power: PlatformPower
+++    public let memoryPressure: PlatformMemoryPressure
++     public let application: PlatformApplication
++     public let sounds: PlatformSounds
++     public let processUsage: PlatformProcessUsage
++@@ -29,6 +31,7 @@
++     public let secrets: PlatformSecrets
++     public let cursor: PlatformCursor
++     public var haptics: PlatformHaptics { base.haptics }
+++    public var speech: PlatformSpeech { base.speech }
++     public var glass: PlatformGlassFactory { base.glass }
++     public var mapSnapshots: PlatformMapSnapshots { base.mapSnapshots }
++     public let capturePermissions: PlatformCapturePermissions
++@@ -42,24 +45,28 @@
++     public var passkeys: PlatformPasskeys { base.passkeys }
++ 
++     init(_ owner: ClipboardOwner, notifications: PlatformNotifications? = nil, idle: (() -> TimeInterval)? = nil, tray: TrayOwner? = nil, appearance: WindowsAppearanceCenter? = nil, taskbar: Taskbar? = nil,
++-         secrets: PlatformSecrets? = nil) {
++-        base = Platform.current
+++         secrets: PlatformSecrets? = nil, base: PlatformServicing = Platform.current,
+++         workspace: PlatformWorkspace? = nil, screens: PlatformScreens? = nil, pasteboard: PlatformPasteboard? = nil, filePanels: PlatformFilePanels? = nil,
+++         network: PlatformNetwork? = nil, sharing: PlatformSharing? = nil, initializeBadge: Bool = true) {
+++        self.base = base
++         self.secrets = secrets ?? base.secrets
++         self.notifications = notifications ?? base.notifications
++         input = idle.map { [base] in HostInput(base: base.input, idle: $0) } ?? base.input
++         let items = tray.map { StatusItems(owner: $0, title: ProcessInfo.processInfo.processName) }
++         application = items == nil && appearance == nil && taskbar == nil ? base.application
++-            : WindowsHostApplication(base: base.application, makeStatusItem: items?.make, appearance: appearance, taskbar: taskbar)
+++            : WindowsHostApplication(base: base.application, makeStatusItem: items?.make, appearance: appearance, taskbar: taskbar, initializeBadge: initializeBadge)
++         accessibility = appearance.map { WindowsAccessibility(appearance: $0, assistive: UnwatchedAssistiveTechnology()) } ?? base.accessibility
++-        pasteboard = WindowsPasteboard(Clipboard(owner))
+++        self.pasteboard = pasteboard ?? WindowsPasteboard(Clipboard(owner))
++         #if os(Windows)
++-        workspace = WindowsWorkspace(shell: HostShell(), events: WindowsSessionEvents(bus: HostSessionEvents(), deliver: Self.onMain),
++-                                     base: base.workspace, processShell: HostProcessShell(), deliver: Self.onMain)
++-        screens = WindowsScreens()
++-        filePanels = WindowsFilePanels(driver: HostFileDialogs(), deliver: Self.onMain)
++-        sharing = WindowsSharing(transport: HostShare())
+++        self.workspace = workspace ?? WindowsWorkspace(shell: HostShell(), events: WindowsSessionEvents(bus: HostSessionEvents(), deliver: Self.onMain),
+++                                                       base: base.workspace, processShell: HostProcessShell(), deliver: Self.onMain)
+++        self.screens = screens ?? WindowsScreens()
+++        self.filePanels = filePanels ?? WindowsFilePanels(driver: HostFileDialogs(), deliver: Self.onMain)
+++        self.sharing = sharing ?? WindowsSharing(transport: HostShare())
++         mediaControls = WindowsMediaControls(host: HostMediaControls())
++-        network = WindowsNetwork(source: HostNetwork())
+++        self.network = network ?? WindowsNetwork(source: HostNetwork())
+++        power = WindowsPower(source: HostPower())
+++        memoryPressure = WindowsMemoryPressure(source: HostMemory(), schedule: HostMemory.repeating)
++         capturePermissions = WindowsCapturePermissions(host: HostCapture(), deliver: Self.onMain)
++         location = WindowsLocation(host: HostLocation(), onMain: Self.onMain)
++         processUsage = WindowsProcessUsage(times: HostProcessUsage.times, privateBytes: HostProcessUsage.privateBytes)
++@@ -67,12 +74,14 @@
++         sounds = feedback
++         cursor = HostCursor(over: feedback)
++         #else
++-        workspace = base.workspace
++-        screens = base.screens
++-        filePanels = base.filePanels
++-        sharing = base.sharing
+++        self.workspace = workspace ?? base.workspace
+++        self.screens = screens ?? base.screens
+++        self.filePanels = filePanels ?? base.filePanels
+++        self.sharing = sharing ?? base.sharing
++         mediaControls = base.mediaControls
++-        network = base.network
+++        self.network = network ?? base.network
+++        power = base.power
+++        memoryPressure = base.memoryPressure
++         capturePermissions = base.capturePermissions
++         location = base.location
++         sounds = base.sounds
++@@ -122,16 +131,43 @@
++ 
++     public static func install(app: String = "org.telegram.loom.desktop", name: String = "LoomDesktop") {
++         ProcessIsolatedBackend.install()
+++        installNative(app: app, name: name, client: nil, activateShell: true)
+++        loom_input_observe { WindowsPlatform.inputReceived() }
+++    }
+++
+++    public static func install(over base: PlatformServicing, app: String, name: String, activateShell: Bool = false) {
+++        installNative(app: app, name: name, client: base, activateShell: activateShell)
+++    }
+++
+++    public static func inputReceived() { idle?.inputReceived() }
+++
+++    private static func installNative(app: String, name: String, client: PlatformServicing?, activateShell: Bool) {
++         let idle = systemIdleTime()
++         WindowsPlatform.idle = idle
++-        loom_input_observe { WindowsPlatform.idle?.inputReceived() }
++-        let notifications = HostToastBus.connect(app: app, name: name).map { WindowsNotificationCenter(bus: $0, deliver: onMain) }
++-        let platform = WindowsPlatform(NativeOwner(), notifications: notifications, idle: { idle.current }, tray: NativeTray.shared,
+++        let shell = WindowsShellServices(active: activateShell, desktop: client == nil, connect: { clearPrevious in
+++            HostToastBus.connect(app: app, name: name).map { WindowsNotificationCenter(bus: $0, clearPrevious: clearPrevious ? .onInstall : .onFirstPost, deliver: onMain) }
+++        }, taskbar: { .host(describeUnread: { describeUnread($0) }) })
+++        let platform = WindowsPlatform(NativeOwner(), notifications: shell.notifications, idle: { idle.current }, tray: NativeTray.shared,
++                                        appearance: WindowsAppearanceCenter(source: HostAppearance(), deliver: onMain),
++-                                       taskbar: .host(describeUnread: { describeUnread($0) }), secrets: secrets(app: app))
+++                                       taskbar: shell.taskbar, secrets: secrets(app: app),
+++                                       base: client ?? Platform.current, filePanels: client?.filePanels, network: client?.network, sharing: client?.sharing,
+++                                       initializeBadge: shell.initializeBadge)
++         Platform.install(platform)
++         (platform.screens as? WindowsScreens)?.follow()
++     }
++     #endif
++ }
+++
+++struct WindowsShellServices {
+++    let notifications: PlatformNotifications?
+++    let taskbar: Taskbar?
+++    let initializeBadge: Bool
+++
+++    init(active: Bool, desktop: Bool, connect: (Bool) -> PlatformNotifications?, taskbar: () -> Taskbar) {
+++        notifications = active ? connect(desktop) : nil
+++        self.taskbar = active ? taskbar() : nil
+++        initializeBadge = desktop
+++    }
+++}
+++
++ #endif
++--- a/Sources/WindowsClipboard/WindowsTray.swift
+++++ b/Sources/WindowsClipboard/WindowsTray.swift
++@@ -129,12 +129,12 @@
++     private let appearance: WindowsAppearanceCenter?
++     private let taskbar: Taskbar?
++ 
++-    init(base: PlatformApplication, makeStatusItem: (() -> PlatformStatusItem?)?, appearance: WindowsAppearanceCenter?, taskbar: Taskbar?) {
+++    init(base: PlatformApplication, makeStatusItem: (() -> PlatformStatusItem?)?, appearance: WindowsAppearanceCenter?, taskbar: Taskbar?, initializeBadge: Bool = true) {
++         self.base = base
++         self.appearance = appearance
++         self.taskbar = taskbar
++         make = makeStatusItem ?? base.makeStatusItem
++-        taskbar?.badge.update(base.dockBadgeLabel)
+++        if initializeBadge { taskbar?.badge.update(base.dockBadgeLabel) }
++     }
++ 
++     func makeStatusItem() -> PlatformStatusItem? { make() }
++@@ -186,7 +186,7 @@
++     }
++     var effectiveAppearance: PlatformAppearance { appearance?.effectiveAppearance ?? base.effectiveAppearance }
++     var accentColor: PlatformDeviceRGBA? { appearance.map(\.accentColor) ?? base.accentColor }
++-    func keepDisplayAwake(reason: String) -> PlatformObservation? { base.keepDisplayAwake(reason: reason) }
+++    func keepDisplayAwake(reason: String) -> PlatformObservation? { WindowsDisplayAwake.system?.request(reason: reason) ?? base.keepDisplayAwake(reason: reason) }
++     func systemColor(_ color: PlatformSystemColor, appearance: PlatformAppearance?) -> PlatformColor { base.systemColor(color, appearance: appearance) }
++     func hasWindow(named name: String) -> Bool { base.hasWindow(named: name) }
++     var signingCertificateDigest: String? { base.signingCertificateDigest }
+ --- a/engine/crates/mtproto-core/Cargo.toml
+ +++ b/engine/crates/mtproto-core/Cargo.toml
+ @@ -21,7 +21,7 @@
+@@ -2376,7 +2627,14 @@
+          media.reducing = false;
+ --- a/host/gpui/src/desktop/mod.rs
+ +++ b/host/gpui/src/desktop/mod.rs
+-@@ -65,6 +65,8 @@
++@@ -60,11 +60,15 @@
++ mod processes;
++ #[cfg(target_os = "windows")]
++ mod protection;
+++#[cfg(target_os = "windows")]
+++mod resources;
++ mod scroll;
++ #[cfg(target_os = "linux")]
+  mod search;
+  #[cfg(target_os = "linux")]
+  mod secrets;
+@@ -2385,7 +2643,7 @@
+  mod shade;
+  mod shader;
+  #[cfg(target_os = "windows")]
+-@@ -89,6 +91,7 @@
++@@ -89,6 +93,7 @@
+  #[cfg(target_os = "linux")]
+  mod tray;
+  mod turn;
+@@ -2393,6 +2651,106 @@
+  #[cfg(target_os = "windows")]
+  mod transport;
+  mod window;
++--- a/host/gpui/src/desktop/resources.rs
+++++ b/host/gpui/src/desktop/resources.rs
++@@ -0,0 +1,97 @@
+++use super::audio::lock;
+++use loom_win32_shell::resources::{MemoryWatch, PowerWatch, memory_is};
+++use safer_ffi::prelude::*;
+++use std::sync::Mutex;
+++
+++static POWER: Mutex<Option<PowerWatch>> = Mutex::new(None);
+++static MEMORY: Mutex<Option<MemoryWatch>> = Mutex::new(None);
+++
+++#[ffi_export]
+++pub fn loom_power_observe(changed: extern "C" fn()) {
+++    *lock(&POWER) = Some(PowerWatch::new(changed));
+++}
+++
+++#[ffi_export]
+++pub fn loom_power_stop() {
+++    *lock(&POWER) = None;
+++}
+++
+++#[ffi_export]
+++pub fn loom_memory_low() -> bool {
+++    memory_is(true)
+++}
+++
+++#[ffi_export]
+++pub fn loom_memory_observe(low: extern "C" fn()) {
+++    *lock(&MEMORY) = MemoryWatch::new(true, low).ok();
+++}
+++
+++#[ffi_export]
+++pub fn loom_memory_stop() {
+++    *lock(&MEMORY) = None;
+++}
+++
+++#[cfg(test)]
+++mod tests {
+++    use super::*;
+++    use std::{
+++        sync::atomic::{AtomicU32, Ordering::SeqCst},
+++        thread::sleep,
+++        time::{Duration, Instant},
+++    };
+++
+++    #[track_caller]
+++    fn wait(calls: &AtomicU32) {
+++        let start = Instant::now();
+++        while calls.load(SeqCst) == 0 {
+++            assert!(
+++                start.elapsed() < Duration::from_secs(5),
+++                "Windows reported nothing"
+++            );
+++            sleep(Duration::from_millis(10));
+++        }
+++    }
+++
+++    #[test]
+++    fn power_settings_are_reported_until_the_watch_stops() {
+++        static CALLS: AtomicU32 = AtomicU32::new(0);
+++        extern "C" fn changed() {
+++            CALLS.fetch_add(1, SeqCst);
+++        }
+++        loom_power_observe(changed);
+++        wait(&CALLS);
+++        for _ in 0..50 {
+++            loom_power_observe(changed);
+++            loom_power_stop();
+++        }
+++        let calls = CALLS.load(SeqCst);
+++        sleep(Duration::from_millis(300));
+++        assert_eq!(CALLS.load(SeqCst), calls);
+++        CALLS.store(0, SeqCst);
+++        loom_power_observe(changed);
+++        wait(&CALLS);
+++        loom_power_stop();
+++    }
+++
+++    #[test]
+++    fn a_memory_level_is_reported_once_while_it_lasts_and_the_watch_stops_at_once() {
+++        static CALLS: AtomicU32 = AtomicU32::new(0);
+++        extern "C" fn reached() {
+++            CALLS.fetch_add(1, SeqCst);
+++        }
+++        assert!(memory_is(false) && !loom_memory_low());
+++        loom_memory_observe(reached);
+++        assert!(lock(&MEMORY).is_some());
+++        sleep(Duration::from_millis(100));
+++        assert_eq!(CALLS.load(SeqCst), 0);
+++        let start = Instant::now();
+++        loom_memory_stop();
+++        assert!(lock(&MEMORY).is_none());
+++        let watch = MemoryWatch::new(false, reached).unwrap();
+++        wait(&CALLS);
+++        sleep(Duration::from_millis(300));
+++        drop(watch);
+++        assert_eq!(CALLS.load(SeqCst), 1);
+++        assert!(start.elapsed() < Duration::from_secs(8));
+++    }
+++}
+ --- a/host/gpui/src/desktop/settings.rs
+ +++ b/host/gpui/src/desktop/settings.rs
+ @@ -0,0 +1,87 @@
+@@ -2762,6 +3120,168 @@
+ +        }
+ +    }
+ +}
++--- a/host/gpui/windows_shell/Cargo.toml
+++++ b/host/gpui/windows_shell/Cargo.toml
++@@ -5,7 +5,7 @@
++ publish = false
++ 
++ [dependencies]
++-windows = { version = "0.62", features = ["ApplicationModel_DataTransfer", "Win32_Media_Audio_Endpoints", "Win32_System_Com_StructuredStorage", "Win32_System_Registry", "Win32_System_Variant", "Win32_UI_Shell_Common"] }
+++windows = { version = "0.62", features = ["ApplicationModel_DataTransfer", "Win32_Media_Audio_Endpoints", "Win32_Security", "Win32_System_Com_StructuredStorage", "Win32_System_Memory", "Win32_System_Power", "Win32_System_Registry", "Win32_System_SystemServices", "Win32_System_Threading", "Win32_System_Variant", "Win32_UI_Shell_Common", "Win32_UI_WindowsAndMessaging"] }
++ 
++ [lib]
++ crate-type = ["rlib"]
++--- a/host/gpui/windows_shell/src/lib.rs
+++++ b/host/gpui/windows_shell/src/lib.rs
++@@ -1,5 +1,7 @@
++ #![allow(unsafe_code)]
++ 
+++pub mod resources;
+++
++ use std::ffi::{c_void, OsStr};
++ use std::os::windows::ffi::OsStrExt;
++ use std::sync::LazyLock;
++--- a/host/gpui/windows_shell/src/resources.rs
+++++ b/host/gpui/windows_shell/src/resources.rs
++@@ -0,0 +1,138 @@
+++use std::{
+++    ffi::c_void,
+++    os::windows::io::{AsRawHandle, FromRawHandle, OwnedHandle},
+++    ptr::{null_mut, with_exposed_provenance_mut},
+++    sync::{Arc, OnceLock},
+++    thread::{Builder, JoinHandle},
+++};
+++use windows::{
+++    Win32::{
+++        Foundation::{HANDLE, WAIT_EVENT, WAIT_OBJECT_0, WAIT_TIMEOUT},
+++        System::{
+++            Memory::{
+++                CreateMemoryResourceNotification, HighMemoryResourceNotification,
+++                LowMemoryResourceNotification,
+++            },
+++            Power::{
+++                DEVICE_NOTIFY_SUBSCRIBE_PARAMETERS, HPOWERNOTIFY, PowerSettingRegisterNotification,
+++                PowerSettingUnregisterNotification,
+++            },
+++            SystemServices::{GUID_ACDC_POWER_SOURCE, GUID_BATTERY_PERCENTAGE_REMAINING},
+++            Threading::{
+++                CreateEventW, INFINITE, SetEvent, WaitForMultipleObjects, WaitForSingleObject,
+++            },
+++        },
+++        UI::WindowsAndMessaging::DEVICE_NOTIFY_CALLBACK,
+++    },
+++    core::{GUID, Result},
+++};
+++
+++const PAUSE: u32 = 10_000;
+++const SETTINGS: [GUID; 2] = [GUID_ACDC_POWER_SOURCE, GUID_BATTERY_PERCENTAGE_REMAINING];
+++
+++type Changed = extern "C" fn();
+++
+++static RECIPIENT: OnceLock<usize> = OnceLock::new();
+++static POWER_CHANGED: OnceLock<Changed> = OnceLock::new();
+++
+++extern "system" fn power_changed(_: *const c_void, _: u32, _: *const c_void) -> u32 {
+++    if let Some(changed) = POWER_CHANGED.get() {
+++        changed();
+++    }
+++    0
+++}
+++
+++pub struct PowerWatch(Vec<HPOWERNOTIFY>);
+++
+++impl PowerWatch {
+++    pub fn new(changed: Changed) -> Self {
+++        POWER_CHANGED.get_or_init(|| changed);
+++        let recipient = *RECIPIENT.get_or_init(|| {
+++            let parameters = DEVICE_NOTIFY_SUBSCRIBE_PARAMETERS {
+++                Callback: Some(power_changed),
+++                Context: null_mut(),
+++            };
+++            Box::into_raw(Box::new(parameters)).expose_provenance()
+++        });
+++        let recipient = HANDLE(with_exposed_provenance_mut(recipient));
+++        let register = |setting: &GUID| {
+++            let mut handle = null_mut();
+++            let error = unsafe {
+++                PowerSettingRegisterNotification(
+++                    setting,
+++                    DEVICE_NOTIFY_CALLBACK,
+++                    recipient,
+++                    &mut handle,
+++                )
+++            };
+++            error.is_ok().then_some(HPOWERNOTIFY(handle as isize))
+++        };
+++        Self(SETTINGS.iter().filter_map(register).collect())
+++    }
+++}
+++
+++impl Drop for PowerWatch {
+++    fn drop(&mut self) {
+++        for handle in &self.0 {
+++            let _ = unsafe { PowerSettingUnregisterNotification(*handle) };
+++        }
+++    }
+++}
+++
+++fn raw(handle: &OwnedHandle) -> HANDLE {
+++    HANDLE(handle.as_raw_handle())
+++}
+++
+++fn memory(low: bool) -> Result<OwnedHandle> {
+++    let level = if low {
+++        LowMemoryResourceNotification
+++    } else {
+++        HighMemoryResourceNotification
+++    };
+++    unsafe {
+++        Ok(OwnedHandle::from_raw_handle(
+++            CreateMemoryResourceNotification(level)?.0,
+++        ))
+++    }
+++}
+++
+++pub fn memory_is(low: bool) -> bool {
+++    memory(low).is_ok_and(|level| unsafe { WaitForSingleObject(raw(&level), 0) } == WAIT_OBJECT_0)
+++}
+++
+++pub struct MemoryWatch {
+++    stop: Arc<OwnedHandle>,
+++    thread: Option<JoinHandle<()>>,
+++}
+++
+++impl MemoryWatch {
+++    pub fn new(low: bool, changed: Changed) -> Result<Self> {
+++        let level = memory(low)?;
+++        let stop = Arc::new(unsafe {
+++            OwnedHandle::from_raw_handle(CreateEventW(None, true, false, None)?.0)
+++        });
+++        let stopped = stop.clone();
+++        let watch = move || {
+++            while unsafe { WaitForMultipleObjects(&[raw(&stopped), raw(&level)], false, INFINITE) }
+++                == WAIT_EVENT(WAIT_OBJECT_0.0 + 1)
+++            {
+++                changed();
+++                if unsafe { WaitForSingleObject(raw(&stopped), PAUSE) } != WAIT_TIMEOUT {
+++                    break;
+++                }
+++            }
+++        };
+++        Ok(Self {
+++            stop,
+++            thread: Some(Builder::new().name("loom-memory".into()).spawn(watch)?),
+++        })
+++    }
+++}
+++
+++impl Drop for MemoryWatch {
+++    fn drop(&mut self) {
+++        if unsafe { SetEvent(raw(&self.stop)) }.is_ok() {
+++            let _ = self.thread.take().map(JoinHandle::join);
+++        }
+++    }
+++}
+ --- a/host/media/Cargo.lock
+ +++ b/host/media/Cargo.lock
+ @@ -14,6 +14,12 @@
+diff --git a/tools/portable-client/README.md b/tools/portable-client/README.md
+index b4a104082..542fe3ffd 100644
+--- a/tools/portable-client/README.md
++++ b/tools/portable-client/README.md
+@@ -148,10 +148,10 @@ Tests of the scripts: `python3 -B -m unittest discover -s tools/portable-client
+ 
+ ## Limits
+ 
+-- `Platform.current` answers with the system on Linux for links, files, folders, notifications, file panels, the theme, the idle time and the network state, and on Windows for links, files, folders, the clipboard, displays, the theme, the idle time and the network state. The other services are still the portable fallback. On Windows a file is shown by opening its folder without selecting it, and moving files to the recycle bin fails.
++- `Platform.current` answers with the system on Linux for links, files, folders, notifications, file panels, the theme, the idle time and the network state. On Windows the client also uses the shared `WindowsPlatform` services for media controls, location, capture permissions, secrets, power, network, memory pressure, process usage and the status item, alongside its existing links, files, folders, clipboard, displays, theme and idle time. Windows speech and user verification still use the portable fallback until their native hosts are available. The primary interactive Windows client in its usual profile attaches the native notification center and taskbar badge without posting or changing the badge at startup. Sample, screenshot, compile and forwarded launches do not register them. File panels, deciding which messages to show and setting the unread count remain separate work. File reveal and recycling use LoomDesktop's existing Windows workspace.
+ - Traffic goes over TCP or, where that is blocked, over HTTP or TLS to the servers of Telegram Web. It can go through a SOCKS5, MTProxy (also with a fake TLS secret) or web proxy. Set one up in Settings (Edit, then Proxy) or, when Telegram can't be reached, with the button on the sign-in page. The list there asks Telegram for an answer through every server and shows the time. While the server in use doesn't work, the window says why and asks again every five seconds.
+ - The system checks every TLS certificate, and no setting turns that off. A web proxy's page is only searched for its token: none of its code runs.
+-- The storage key is protected with DPAPI on Windows. On Linux the Secret Service (GNOME Keyring, KWallet) keeps it and `storage.key` only names the entry, so a copy of the folder can't be opened without the keyring. A key from an older build moves there at the next start. Without a keyring the log says so and the key stays in a file only the user can read, as on macOS and with `--sample`. `ClientProbe` doesn't use the keyring.
++- On Windows `WindowsSecrets` keeps the storage key with the system's user-bound data protection; `storage.key` is a DPAPI-protected reference to that entry. An older DPAPI-protected key moves there only after the new entry has been read back. If the Windows secret store is unavailable the key remains protected by DPAPI directly. On Linux the Secret Service (GNOME Keyring, KWallet) keeps the key and `storage.key` only names the entry, so a copy of the folder can't be opened without the keyring. A key from an older build moves there at the next start. Without a Linux keyring the log says so and the key stays in a file only the user can read. On macOS, with `--sample` and in `ClientProbe`, the client uses the file instead of the secret store (protected by DPAPI on Windows).
+ - Media bytes are decoded only in two helper processes that `ProcessIsolatedBackend` starts in the platform sandbox (seccomp and Landlock on Linux, an AppContainer on Windows). `ImageDecodeHelper` turns photos, stickers and thumbnails into RGBA of at most 2048 pixels per edge. `MediaPlaybackHelper` returns frames and samples of animated and video stickers, custom emoji, GIFs, videos, round videos, voice messages and music. Keep both beside `ClientApp`.
+ - On Windows the first helper launch lets application packages read the helper and the DLLs beside it, so the app runs from any folder its user owns. In a session without a visible desktop, such as SSH, it also lets them read the attributes of that session's window station, which Windows needs to load `user32.dll`. If the user can't change the folder's permissions and packages can't read it (Program Files is fine), media stays unavailable. This happens when an administrator unpacked the folder for another user; there run `icacls <folder> /grant *S-1-15-2-1:(OI)(CI)(RX)` once as administrator. The log then says `unavailable` for every picture.
+ - Foundation for Windows finds the time zone only when Windows is in English, so the client looks it up at start (`Shims/ClientPlatform/windows.c`). The five zones listed there end the app when they become Foundation's default, so they get a fixed offset. The list is complete for Swift 6.2.3: check it again when you update Swift, because other ICU versions return other names.
+@@ -167,6 +167,6 @@ Tests of the scripts: `python3 -B -m unittest discover -s tools/portable-client
+ - A profile shows the facts, the main actions and up to 64 members. Shared media, gifts, stories, editing and administration are missing: `peer.info.page.loom` expects its header and media rows from the Mac host.
+ - Sending text and files, read marks, typing, folders, the archive and forum topics use the engine but haven't been checked against the servers: a real account was only used to restore the session, load the chat list and open and scroll chats.
+ - When the system says that the network is gone, the open chat shows "waiting for network" and the engine closes its connections. When the network is back, or another one takes its place, the engine connects at once. The state comes from the network monitor of the desktop portal on Linux and from the connectivity hint of Windows 10 (version 2004) or newer. Without an answer the client behaves as if the network were there, and even without a network the engine tries again every 30 seconds. `ClientProbe` has no window host and doesn't follow the network.
+-- The selected account is online, and the messages on screen are marked as read, only while the window is active and the last input is less than 30 seconds old (`ClientPresence.swift`). The idle time comes from GNOME or the screen saver extension of X11 on Linux and from the last input of the session on Windows. On other Wayland desktops only input in the client's own window counts, and on macOS an active window is enough.
++- The selected account is online, and the messages on screen are marked as read, only while the window is active and the last input is less than 30 seconds old (`ClientPresence.swift`). The idle time comes from GNOME or the screen saver extension of X11 on Linux and from the last input of the session on Windows. Windows sleep suspends presence and waking checks the window and idle time again. On other Wayland desktops only input in the client's own window counts, and on macOS an active window is enough.
+ - A link opens the chat and the message it names. A `text` is added to the draft of that chat, a share link (`t.me/share/url`, `tg://msg_url`) waits above the chat list until a chat is chosen, and a `start` parameter shows the Start button of the bot. None of them sends anything by itself. A mini app, a voice chat and the comment below a channel post are left out. Other pages of t.me, such as sticker sets and stories, open in the browser, and their `tg://` form is answered with "Unsupported". On macOS the client isn't registered for `tg://`, and a second start doesn't find the first one.
+ - Passkey sign-in is off.
+diff --git a/tools/portable-client/Shims/ClientPlatform/include/ClientPlatform.h b/tools/portable-client/Shims/ClientPlatform/include/ClientPlatform.h
+index 39d20bf5c..cd89c0f13 100644
+--- a/tools/portable-client/Shims/ClientPlatform/include/ClientPlatform.h
++++ b/tools/portable-client/Shims/ClientPlatform/include/ClientPlatform.h
+@@ -11,9 +11,7 @@ bool client_instance(const char *_Nonnull folder, const char *_Nonnull message,
+ int32_t client_protect(const uint8_t *_Nonnull data, int32_t count, uint8_t *_Nonnull result, int32_t capacity);
+ int32_t client_unprotect(const uint8_t *_Nonnull data, int32_t count, uint8_t *_Nonnull result, int32_t capacity);
+ #if defined(_WIN32)
+-bool client_shell_open(const uint16_t *_Nonnull target);
+-int64_t client_light_theme(void);
+-void client_theme_watch(void (*_Nonnull changed)(void));
++bool client_instance_is_primary(void);
+ bool client_network_read(uint32_t *_Nonnull connectivity, uint32_t *_Nonnull cost);
+ void client_network_watch_once(void (*_Nonnull changed)(void));
+ bool client_is_packaged(void);
+diff --git a/tools/portable-client/Shims/ClientPlatform/windows.c b/tools/portable-client/Shims/ClientPlatform/windows.c
+index 9feaa82c3..0b8f2305d 100644
+--- a/tools/portable-client/Shims/ClientPlatform/windows.c
++++ b/tools/portable-client/Shims/ClientPlatform/windows.c
+@@ -129,6 +129,7 @@ int32_t client_unprotect(const uint8_t *data, int32_t count, uint8_t *result, in
+ enum { instance_limit = 65536, path_limit = 4096 };
+ 
+ static HANDLE instance;
++static bool serving_instance;
+ static uint8_t sealed[instance_limit];
+ static char handed[instance_limit];
+ static void (*deliver)(const char *message);
+@@ -150,6 +151,8 @@ static DWORD WINAPI attend(LPVOID context) {
+     return 0;
+ }
+ 
++bool client_instance_is_primary(void) { return serving_instance; }
++
+ bool client_instance(const char *folder, const char *message, void (*received)(const char *message)) {
+     static wchar_t given[path_limit], full[path_limit];
+     wchar_t name[64];
+@@ -169,6 +172,7 @@ bool client_instance(const char *folder, const char *message, void (*received)(c
+         deliver = received;
+         HANDLE thread = CreateThread(NULL, 0, attend, NULL, 0, NULL);
+         if (thread != NULL) {
++            serving_instance = true;
+             CloseHandle(thread);
+         }
+         return false;
+@@ -181,41 +185,6 @@ bool client_instance(const char *folder, const char *message, void (*received)(c
+     return protected > 0 && CallNamedPipeW(name, letter, (DWORD)protected, &answer, 1, &count, 2000) && count == 1;
+ }
+ 
+-bool client_shell_open(const uint16_t *target) {
+-    SHELLEXECUTEINFOW open = {.cbSize = sizeof(open), .fMask = SEE_MASK_FLAG_NO_UI, .lpVerb = L"open", .lpFile = (const wchar_t *)target, .nShow = SW_SHOWNORMAL};
+-    return ShellExecuteExW(&open);
+-}
+-
+-static const wchar_t *const theme = L"Software\\Microsoft\\Windows\\CurrentVersion\\Themes\\Personalize";
+-
+-int64_t client_light_theme(void) {
+-    DWORD value = 0, size = sizeof(value);
+-    return RegGetValueW(HKEY_CURRENT_USER, theme, L"AppsUseLightTheme", RRF_RT_REG_DWORD, NULL, &value, &size) == ERROR_SUCCESS ? (int64_t)value : -1;
+-}
+-
+-static DWORD WINAPI follow(LPVOID context) {
+-    void (*changed)(void) = (void (*)(void))context;
+-    HKEY key = NULL;
+-    HANDLE event = CreateEventW(NULL, FALSE, FALSE, NULL);
+-    if (event == NULL || RegOpenKeyExW(HKEY_CURRENT_USER, theme, 0, KEY_NOTIFY, &key) != ERROR_SUCCESS) {
+-        return 1;
+-    }
+-    while (RegNotifyChangeKeyValue(key, FALSE, REG_NOTIFY_CHANGE_LAST_SET, event, TRUE) == ERROR_SUCCESS) {
+-        changed();
+-        if (WaitForSingleObject(event, INFINITE) != WAIT_OBJECT_0) {
+-            break;
+-        }
+-    }
+-    return 0;
+-}
+-
+-void client_theme_watch(void (*changed)(void)) {
+-    HANDLE thread = CreateThread(NULL, 0, follow, (LPVOID)changed, 0, NULL);
+-    if (thread != NULL) {
+-        CloseHandle(thread);
+-    }
+-}
+-
+ typedef DWORD(WINAPI *NetworkReader)(NL_NETWORK_CONNECTIVITY_HINT *hint);
+ typedef DWORD(WINAPI *NetworkWatcher)(PNETWORK_CONNECTIVITY_HINT_CHANGE_CALLBACK changed, PVOID context, BOOLEAN at_once, PHANDLE watch);
+ typedef DWORD(WINAPI *AddressWatcher)(ADDRESS_FAMILY family, PUNICAST_IPADDRESS_CHANGE_CALLBACK changed, PVOID context, BOOLEAN at_once, PHANDLE watch);
+diff --git a/tools/portable-client/stage.py b/tools/portable-client/stage.py
+index a82a786ce..940ef09af 100644
+--- a/tools/portable-client/stage.py
++++ b/tools/portable-client/stage.py
+@@ -66,8 +66,7 @@ LOOM_COMMIT = "c46cc0d8b602ed2019d4a7eaa8f8ef03751014a9"
+ RESOURCES = PACKAGES / "LoomTelegram/Sources/LoomTelegram/Resources"
+ LOOM_TARGETS = ("LoomPortableSIMD", "LoomSIMD", "LoomGeometry", "LoomCoreAnimation", "LoomGame", "LoomWireBytes", "LoomTiledImport", "LoomCore", "LoomCompiler")
+ DESKTOP_ONLY = {"main.swift", "Bench.swift", "BenchPictures.swift", "Android.swift", "Cards.swift", "DemoScreens.swift", "DocumentAudio.swift", "DocumentTests.swift", "LinuxPlatform.swift", "WindowsPlatform.swift", "WindowsScreens.swift", "WindowsWorkspace.swift"}
+-DESKTOP_SYSTEMS = {"LinuxPortal": "Linux", "WindowsClipboard": "Windows"}
+-WINDOWS_CLIPBOARD = {"Clipboard.swift", "Drop.swift", "Formats.swift", "Images.swift", "NativeOwner.swift", "WindowsPasteboard.swift"}
++DESKTOP_TARGETS = ("CLoomHost", "HostInput", "WindowsClipboard")
+ 
+ APP = {
+     "Account/LoomAppDataAuth.swift": PACKAGES / "TelegramCoreBackend/Sources/TelegramCoreBackend/LoomAppDataAuth.swift",
+@@ -346,22 +345,27 @@ def loom_source(cache):
+     return source
+ 
+ 
++def stage_desktop_sources(base, desktop):
++    app = base / "Sources/ClientApp/Desktop"
++    for name in DESKTOP_TARGETS:
++        copy(desktop / "Sources" / name, base / "Sources" / name)
++    for source in sorted((desktop / "Sources/LoomDesktop").glob("*.swift")):
++        if source.name not in DESKTOP_ONLY:
++            copy(source, app / source.name)
++    for source in sorted((desktop / "Sources/LinuxPortal").glob("*.swift")):
++        if source.name not in DESKTOP_ONLY:
++            write(app / f"LinuxPortal+{source.name}", f"#if os(Linux)\n{read(source)}#endif\n")
++
++
+ def build_app(base, cache):
+     loom = loom_source(cache)
+     desktop = loom / "Devkit/desktop"
+     for name in LOOM_TARGETS:
+         copy(loom / "Sources" / name, base / "Sources" / name)
+-    copy(desktop / "Sources/CLoomHost", base / "Sources/CLoomHost")
+     for name in ("gpui", "media"):
+         copy(loom / "Devkit" / name, base / "host" / name)
++    stage_desktop_sources(base, desktop)
+     app = base / "Sources/ClientApp"
+-    for source in sorted((desktop / "Sources/LoomDesktop").glob("*.swift")):
+-        if source.name not in DESKTOP_ONLY:
+-            copy(source, app / "Desktop" / source.name)
+-    for folder, system in DESKTOP_SYSTEMS.items():
+-        for source in sorted((desktop / "Sources" / folder).glob("*.swift")):
+-            if source.name not in DESKTOP_ONLY and (system != "Windows" or source.name in WINDOWS_CLIPBOARD):
+-                write(app / "Desktop" / f"{folder}+{source.name}", f"#if os({system})\n{read(source)}#endif\n")
+     for name, source in APP.items():
+         (app / name).parent.mkdir(parents=True, exist_ok=True)
+         write(app / name, APP_IMPORTS.sub("", read(source)))
+diff --git a/tools/portable-client/test_stage.py b/tools/portable-client/test_stage.py
+index d7026e0ab..7a2397bd5 100644
+--- a/tools/portable-client/test_stage.py
++++ b/tools/portable-client/test_stage.py
+@@ -35,6 +35,32 @@ class FolderTests(unittest.TestCase):
+         return subprocess.run(["git", *identity, *arguments], cwd=self.root, check=True, capture_output=True).stdout.decode().strip()
+ 
+ 
++class DesktopSourcesTests(FolderTests):
++    def test_windows_platform_sources_and_host_input_are_staged(self):
++        loom = self.root / "loom"
++        base = self.root / "out"
++        for name in ("CLoomHost/include/loom_host.h", "HostInput/HostInput.swift", "HostInput/HostCursor.swift", "LoomDesktop/Screen.swift", "LoomDesktop/main.swift",
++                     "LinuxPortal/LinuxPlatform.swift", "LinuxPortal/HostPortal.swift", "WindowsClipboard/WindowsPlatform.swift", "WindowsClipboard/WindowsScreens.swift",
++                     "WindowsClipboard/HostShare.swift", "WindowsClipboard/HostDataProtection.swift", "WindowsClipboard/HostMediaControls.swift",
++                     "WindowsClipboard/HostResources.swift", "WindowsClipboard/HostShell.swift", "WindowsClipboard/NativeTray.swift", "WindowsClipboard/Clipboard.swift",
++                     "WindowsClipboard/NewHost.swift"):
++            self.put("loom/Devkit/desktop/Sources/" + name, b"source\n")
++        for name in ("gpui", "media"):
++            self.put("loom/Devkit/" + name + "/Cargo.toml", b"source\n")
++        with patch.object(stage, "loom_source", return_value=loom), patch.object(stage, "LOOM_TARGETS", ()), patch.object(stage, "APP", {}), \
++             patch.object(stage, "PORTABLE", {}), patch.object(stage, "run_script", side_effect=StopIteration):
++            with self.assertRaises(StopIteration):
++                stage.build_app(base, self.root / "cache")
++        sources = base / "Sources/ClientApp/Desktop"
++        self.assertEqual(files.listed(sources), {"Screen.swift", "LinuxPortal+HostPortal.swift"})
++        original = loom / "Devkit/desktop/Sources/WindowsClipboard"
++        staged = base / "Sources/WindowsClipboard"
++        self.assertEqual(files.listed(staged), files.listed(original))
++        for name in files.listed(original):
++            self.assertEqual((staged / name).read_bytes(), (original / name).read_bytes(), name)
++        self.assertEqual(files.listed(base / "Sources/HostInput"), {"HostInput.swift", "HostCursor.swift"})
++
++
+ class NewlineTests(FolderTests):
+     def test_text_gets_unix_newlines_and_binary_data_stays(self):
+         self.assertEqual(files.unix_newlines(b"a\r\nb\rc\n"), b"a\nb\rc\n")

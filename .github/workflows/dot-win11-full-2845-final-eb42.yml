@@ -1,0 +1,135 @@
+name: Verify the exact final Windows service candidate on the landed c46 pin
+on:
+  push:
+    branches: [dot-win11-full-2845-final-eb42]
+    paths: ['.github/workflows/dot-win11-full-2845-final-eb42.yml']
+permissions: {}
+concurrency:
+  group: verify-full-2845-final-eb42
+  cancel-in-progress: false
+jobs:
+  portable:
+    if: github.repository == 'larrymandes/Loom' && github.event.repository.private == false
+    runs-on: windows-11-arm
+    timeout-minutes: 150
+    defaults:
+      run:
+        shell: pwsh
+    env:
+      CARGO_INCREMENTAL: '0'
+      CARGO_BUILD_JOBS: '3'
+      RUSTUP_TOOLCHAIN: '1.100.0-aarch64-pc-windows-msvc'
+      GIT_TERMINAL_PROMPT: '0'
+      GIT_LFS_SKIP_SMUDGE: '1'
+    steps:
+      - name: Confirm native hosted Windows 11 ARM64
+        run: |
+          $os = Get-CimInstance Win32_OperatingSystem
+          $arch = [System.Runtime.InteropServices.RuntimeInformation]::OSArchitecture
+          if ($os.ProductType -ne 1 -or [int]$os.BuildNumber -lt 22000 -or $arch -ne 'Arm64') { throw 'Incorrect OS or architecture' }
+          $os | Select-Object Caption, Version, BuildNumber
+          Get-PSDrive -PSProvider FileSystem | Select-Object Name,Free,Used
+      - name: Install native Swift 6.2.3
+        uses: compnerd/gha-setup-swift@57fe462cd3c7b05ae8fcff79b00719312e305257
+        with:
+          swift-version: swift-6.2.3-release
+          swift-build: 6.2.3-RELEASE
+          build_arch: arm64
+          cache: 'false'
+      - name: Stage exact public revisions with the reviewed overlay
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $PSNativeCommandUseErrorActionPreference = $true
+          $drive = [IO.Path]::GetPathRoot($env:GITHUB_WORKSPACE)
+          $source = Join-Path $drive 'tgsrc'
+          $stage = Join-Path $drive 'tgstage'
+          $patch = Join-Path $env:RUNNER_TEMP 'client-2845.patch'
+          "TG_SRC=$source" >> $env:GITHUB_ENV
+          "TG_STAGE=$stage" >> $env:GITHUB_ENV
+          if ($env:TELEGRAM_API_HASH -or $env:TELEGRAM_API_ID) { throw 'This is a credential-free sample build' }
+          $owner = 'eb42c5e0378d8f91566c0da0890809be666f9c91'
+          $ios = '9dc6a9106a16162e6935e90f8ee39864e4bfd2b1'
+          Invoke-WebRequest "https://raw.githubusercontent.com/larrymandes/Loom/$env:GITHUB_SHA/diagnostics/2845-final-eb42-client.patch" -OutFile $patch
+          if ((Get-FileHash $patch -Algorithm SHA256).Hash -ne '9efdec1671999f4e1bd5a2ef3a10bca3103557b33f5af7aab033a26f64745b6c') { throw 'Wrong overlay' }
+          git config --global core.longpaths true
+          git config --global core.autocrlf false
+          git init $source
+          git -C $source remote add origin https://github.com/TelegramMessenger/telegram-macos.git
+          git -C $source fetch --no-tags --depth=1 origin $owner
+          git -C $source checkout --detach FETCH_HEAD
+          if ((git -C $source rev-parse HEAD) -ne $owner) { throw 'Wrong client revision' }
+          git -C $source apply --check --whitespace=nowarn $patch
+          git -C $source apply --whitespace=nowarn $patch
+          Set-Location $source
+          if ((Get-FileHash 'tools/portable-client/Patches/client.patch' -Algorithm SHA256).Hash -ne 'b915104d028e7dc7a5dda1cd6f5d3d5c209211c09b47392fcec1b38426e10bc6') { throw 'Wrong full nested patch' }
+          rustup toolchain install $env:RUSTUP_TOOLCHAIN --profile minimal
+          $swift = (swift --version) -join " "
+          $rust = (rustc -vV) -join " "
+          if ($swift -notmatch 'Swift version 6[.]2[.]3\b' -or $swift -notmatch 'aarch64-[a-z]+-windows-msvc') { throw 'Incorrect native Swift version or architecture' }
+          if ($rust -notmatch 'release: 1[.]100[.]0\b' -or $rust -notmatch 'host: aarch64-pc-windows-msvc') { throw 'Incorrect native Rust version or architecture' }
+          Write-Host $swift
+          Write-Host $rust
+          git config submodule.packages/Loom.url https://github.com/TelegramMessenger/Loom.git
+          git submodule update --init --filter=blob:none -- packages/Loom
+          if ((git -C packages/Loom rev-parse HEAD) -ne 'c46cc0d8b602ed2019d4a7eaa8f8ef03751014a9') { throw 'Wrong Loom checkout revision' }
+          git clone --no-checkout --filter=blob:none --single-branch --branch loom-macos-pin https://github.com/TelegramMessenger/Telegram-iOS.git submodules/telegram-ios
+          git -C submodules/telegram-ios sparse-checkout init --cone
+          git -C submodules/telegram-ios sparse-checkout set --skip-checks build-system/SwiftTL build-system/lean submodules/SSignalKit submodules/ManagedFile submodules/Utils/RangeSet submodules/Emoji submodules/MediaPreuploadRegistry submodules/SimBindRules submodules/TelegramCore submodules/Postbox submodules/MTProtoRustEngine submodules/sqlcipher submodules/WebProxyTransport submodules/TelegramApi third-party/lean-runtime third-party/mtproto-engine third-party/libvpx/libvpx
+          git -C submodules/telegram-ios checkout --detach $ios
+          git -C submodules/telegram-ios submodule update --init -- third-party/mtproto-engine third-party/libvpx/libvpx
+          if ((git -C submodules/telegram-ios rev-parse HEAD) -ne $ios) { throw 'Wrong public iOS revision' }
+          python -B -m unittest discover -s tools/portable-client -p 'test_*.py'
+          python -B tools/portable-client/stage.py $stage
+          $tree = Join-Path $stage tree
+          $offline = Get-Content -Raw -LiteralPath (Join-Path $tree 'Sources/ClientSession/ClientCredentials.swift')
+          if ($offline -notmatch '(?m)^\s*static let id: Int32 = 9\s*$' -or $offline -notmatch '(?m)^\s*static let hash = ""\s*$') { throw 'Build must use an offline sample identity' }
+          foreach ($file in 'Sources/WindowsClipboard/WindowsPlatform.swift','Sources/WindowsClipboard/HostResources.swift','Sources/CLoomHost/include/loom_host.h','Sources/HostInput','Sources/ClientApp/ClientServices.swift','Sources/ClientApp/ClientMediaKeys.swift') {
+            if (!(Test-Path (Join-Path $tree $file))) { throw "Staged source missing: $file" }
+          }
+          if (Get-ChildItem (Join-Path $tree Sources/ClientApp) -Filter 'WindowsClipboard+*.swift' -Recurse) { throw 'Duplicate Windows sources' }
+          $gate = Get-Content -Raw -LiteralPath (Join-Path $tree 'Sources/ClientAppTests/ClientServicesTests.swift')
+          foreach ($assertion in 'XCTAssertTrue(item is WindowsStatusItem)', 'XCTAssertEqual(tray.added, [1])', 'XCTAssertEqual(tray.removed, [1])', 'XCTAssertEqual(badges, active ?') {
+            if (!$gate.Contains($assertion)) { throw "Required fake shell identity/delegation coverage absent: $assertion" }
+          }
+          Get-PSDrive -PSProvider FileSystem | Select-Object Name,Free,Used
+      - name: Build and package the real portable client
+        id: package
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $PSNativeCommandUseErrorActionPreference = $true
+          Set-Location (Join-Path $env:TG_STAGE tree)
+          python -B package.py (Join-Path $env:TG_STAGE package)
+      - name: Run actual staged service, transport, startup and theme tests
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $PSNativeCommandUseErrorActionPreference = $true
+          $tree = Join-Path $env:TG_STAGE tree
+          Set-Location $tree
+          $env:CLIENT_NATIVE_LIBRARY = Join-Path $tree 'native/target/release'
+          $env:LOOM_HOST_LIBRARY = Join-Path $tree 'host/gpui/target/release'
+          $env:CLIENT_MEDIA_LIBRARY = Join-Path $tree 'host/media/target/release'
+          $env:CLIENT_PLAYBACK_LIBRARY = Join-Path $tree 'playback/target/release'
+          $env:PATH = "$env:LOOM_HOST_LIBRARY;$env:PATH"
+          $env:CLIENT_PACKAGE = '1'
+          $out = & swift test -c release -j 3 --filter 'ClientServicesTests|ClientMediaKeysTests|ClientRouteTests|ClientThemeTests' 2>&1 | Tee-Object -FilePath (Join-Path $env:RUNNER_TEMP '2845-tests.log')
+          $out | Select-Object -Last 25
+          if ($LASTEXITCODE -ne 0) { throw 'Client tests failed' }
+          $raw = $out -join "`n"
+          foreach ($name in 'ClientServicesTests','ClientMediaKeysTests','ClientRouteTests','ClientThemeTests') {
+            if (!$raw.Contains($name)) { throw "Test class not reported: $name" }
+          }
+          $required = @('testWindowsInstallUsesSharedPlatformServices', 'testOnlyThePrimaryShellAttachesTheProvidersWithoutWriting', 'testTheInstalledWorkspaceDeliversSleepAndWake', 'testAnIdleReplyBeforeSleepCannotMarkTheWakingWindowUsed', 'testWindowsStorageKeyMigratesAndRestartsWithoutChangingTheKey', 'testWindowsPlatformKeepsTheClientNetworkProvider', 'testTheStateOfTheNetworkComesFromWindows', 'testMediaKeysPublishAndControlOnlyActivePlayback', 'testWindowsAnimationSettingsReachLoomAndCanStopBeingObserved', 'testOnlyTheUsualInteractiveOwnerActivatesTheWindowsShell')
+          foreach ($case in $required) {
+            $passed = [regex]::Match($raw, ('(?im)^Test Case [^\r\n]*\b' + [regex]::Escape($case) + '\b[^\r\n]*\bpassed\b'))
+            if (!$passed.Success) { throw "Required case did not pass: $case" }
+            Write-Host $passed.Value.Trim()
+          }
+          Write-Host 'Required ClientServicesTests.testOnlyThePrimaryShellAttachesTheProvidersWithoutWriting passed; exact source also checks fake status-item identity, add/remove and badge update/clear without startup writes.'
+          if ($raw -notmatch 'Executed [1-9][0-9]* tests?, with 0 failures') { throw 'No passing XCTest aggregate found' }
+      - name: Verify the packaged client draws a real offline sample
+        if: always() && steps.package.outcome == 'success' && !cancelled()
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $PSNativeCommandUseErrorActionPreference = $true
+          Set-Location (Join-Path $env:TG_STAGE tree)
+          python -B -c "import package,sys; from pathlib import Path; package.smoke(Path(sys.argv[1]))" (Join-Path $env:TG_STAGE package.zip)
