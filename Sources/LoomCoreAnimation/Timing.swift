@@ -33,7 +33,7 @@ public struct LoomAnimationTiming: Hashable {
     public static func settling(mass: Double, stiffness: Double, damping: Double) -> Double {
         let omega = sqrt(stiffness / mass)
         let zeta = damping / (2 * sqrt(stiffness * mass))
-        let decay = zeta < 1 ? zeta * omega : omega * (zeta - sqrt(max(0, zeta * zeta - 1)))
+        let decay = zeta < 1 ? zeta * omega : omega / (zeta + sqrt(max(0, zeta * zeta - 1)))
         guard decay > 0 else { return 2 }
         return min(4, max(0.1, log(1000) / decay))
     }
