@@ -1,0 +1,51 @@
+name: Check motion and timing
+on:
+  push:
+    branches: [verify-timing-presets]
+permissions:
+  contents: read
+jobs:
+  timing:
+    if: github.repository == 'larrymandes/Loom' && github.event.repository.private == false
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-24.04, windows-latest, macos-latest]
+    timeout-minutes: 40
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+          fetch-depth: 8
+      - if: runner.os == 'macOS'
+        run: sudo xcode-select --switch /Applications/Xcode_26.2.app
+      - if: runner.os == 'Linux'
+        run: curl --fail --silent --show-error --location --compressed https://www.swift.org/keys/all-keys.asc | gpg --batch --import -
+      - uses: swift-actions/setup-swift@364295d9c23900ce04d4e5cc708387921b4e50f9
+        if: runner.os != 'Windows'
+        with:
+          swift-version: '6.2.3'
+      - uses: compnerd/gha-setup-swift@main
+        if: runner.os == 'Windows'
+        with:
+          swift-version: swift-6.2.3-release
+          swift-build: 6.2.3-RELEASE
+      - run: swift --version
+      - name: Reproduce against main
+        if: runner.os == 'Linux'
+        shell: bash
+        run: |
+          git restore --source=9cf0fbf --worktree -- Sources
+          if swift test --filter PortableTimingTests > before.log 2>&1; then exit 1; fi
+          grep 'PortableTimingTests.*failed' before.log || { tail -60 before.log; exit 1; }
+          git restore --worktree -- Sources
+      - name: Run timing tests
+        shell: bash
+        run: |
+          swiftc -frontend -parse Sources/LoomCoreAnimationCA/Curve.swift
+          flags=()
+          if [[ "$RUNNER_OS" == Windows ]]; then flags=(-Xlinker /STACK:8388608); export MSYS2_ARG_CONV_EXCL='/STACK:'; fi
+          if [[ "$RUNNER_OS" == macOS ]]; then flags=(-Xswiftc -Xfrontend -Xswiftc -disable-round-trip-debug-types); fi
+          swift test "${flags[@]}" --filter 'Timing|Spring|Keyframe|Motion|Bezier|Animation' 2>&1 | tee after.log
+          grep -E 'testCurvePreservesProgressNearFlatEndpoints.*passed' after.log
