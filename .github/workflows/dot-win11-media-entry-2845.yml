@@ -1,0 +1,37 @@
+name: Windows 11 native media session to active voice proof
+on:
+  push:
+    branches: [dot-win11-media-entry-2845]
+permissions:
+  contents: read
+jobs:
+  media-entry:
+    runs-on: windows-11-arm
+    timeout-minutes: 15
+    steps:
+      - name: Confirm native Windows 11 ARM64
+        shell: pwsh
+        run: |
+          $os = Get-CimInstance Win32_OperatingSystem
+          $os | Select-Object Caption, Version, BuildNumber, ProductType | Format-List
+          $arch = [System.Runtime.InteropServices.RuntimeInformation]::OSArchitecture
+          if ($os.ProductType -ne 1 -or [int]$os.BuildNumber -lt 22000 -or $arch -ne 'Arm64') { throw 'Unexpected runner OS or architecture' }
+      - name: Install Swift ARM64
+        uses: compnerd/gha-setup-swift@57fe462cd3c7b05ae8fcff79b00719312e305257
+        with:
+          swift-version: swift-6.2.3-release
+          swift-build: 6.2.3-RELEASE
+          build_arch: arm64
+          cache: 'false'
+      - name: Download exact synthetic voice fixture and run native panel-to-player test
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $url = "https://raw.githubusercontent.com/larrymandes/Loom/$env:GITHUB_SHA/diagnostics/2845-native-media-entry-v2.zip"
+          $archive = Join-Path $env:RUNNER_TEMP 'media-entry.zip'
+          $dest = Join-Path $env:RUNNER_TEMP 'media-entry'
+          Invoke-WebRequest -Uri $url -OutFile $archive
+          if ((Get-FileHash -Algorithm SHA256 $archive).Hash.ToLowerInvariant() -ne 'e11aa326ba037e1c570800cc041e55c9eac5bbbef5963feda91f427ddb9f3c3c') { throw 'Fixture checksum mismatch' }
+          Expand-Archive -LiteralPath $archive -DestinationPath $dest
+          Push-Location $dest
+          try { & ./verify.ps1 } finally { Pop-Location }
