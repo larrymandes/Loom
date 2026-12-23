@@ -8,7 +8,7 @@ public enum LoomTiming: Hashable {
     public static func parse(_ v: Value?) -> LoomTiming? {
         switch v {
         case let .string(name)?:
-            if LoomCurve.timings.contains(name) { return .named(name) }
+            if LoomCurve.Preset(rawValue: name) != nil { return .named(name) }
             return parseCubicBezier(name)
         case let .list(l)?:
             guard l.count == 4,
@@ -113,8 +113,6 @@ public enum LoomTiming: Hashable {
 public typealias LoomCurve = LoomAnimationTiming
 
 extension LoomCurve {
-    static let timings: Set<String> = ["linear", "easeIn", "easeOut", "easeInOut", "default"]
-
     public static func timed(_ timing: LoomTiming, duration: Double, delay: Double) -> LoomCurve {
         switch timing {
         case let .named(n): return LoomCurve(kind: .timing(n), duration: duration, delay: delay)
@@ -134,7 +132,7 @@ extension LoomCurve {
             case "snappy": let c = spring(response: 0.3, bounce: 0.15); return (c.duration, c)
             case "interactive": let c = spring(response: 0.15, bounce: 0); return (c.duration, c)
             default:
-                if timings.contains(name) { return (0.25, LoomCurve(kind: .timing(name), duration: 0.25, delay: 0)) }
+                if Preset(rawValue: name) != nil { return (0.25, LoomCurve(kind: .timing(name), duration: 0.25, delay: 0)) }
                 if let t = LoomTiming.parseCubicBezier(name) { return (0.25, timed(t, duration: 0.25, delay: 0)) }
                 return (Double(name) ?? 0, nil)
             }
@@ -497,12 +495,12 @@ public struct LoomKeyframes: Hashable {
 }
 
 public struct LoomTimingCurve {
-    package let x1: Double, y1: Double, x2: Double, y2: Double
+    let x1: Double, y1: Double, x2: Double, y2: Double
 
     public init(_ timing: LoomTiming) {
         switch timing {
         case let .bezier(a, b, c, d): (x1, y1, x2, y2) = (a, b, c, d)
-        case let .named(name): (x1, y1, x2, y2) = LoomCurve.controlPoints(for: name)
+        case let .named(name): (x1, y1, x2, y2) = (LoomCurve.Preset(rawValue: name) ?? .linear).controlPoints
         }
     }
 

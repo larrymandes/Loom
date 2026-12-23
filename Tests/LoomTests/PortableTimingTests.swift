@@ -28,9 +28,24 @@ final class PortableTimingTests: XCTestCase {
         }
     }
 
+    func testUnknownTimingRetainsEachAPIsFallback() {
+        let custom = LoomTimingCurve(.named("unknown"))
+        XCTAssertEqual(custom.value(at: 0.3), 0.3)
+        let timing = LoomAnimationTiming(kind: .timing("unknown"), duration: 1, delay: 0)
+        XCTAssertEqual(timing.progress(at: 0.3), LoomTimingCurve(.named("default")).value(at: 0.3))
+    }
+
     func testStrongDampingDoesNotLoseTheSlowRate() {
         XCTAssertEqual(LoomAnimationTiming.settling(mass: 1, stiffness: 1, damping: 1e10), 4)
         XCTAssertEqual(LoomAnimationTiming.settling(mass: 1, stiffness: 1e20, damping: 1e19), log(1000) / 10, accuracy: 1e-10)
+    }
+
+    func testFiniteRestTimeWhenTheToleranceRatioOverflows() throws {
+        let spring = try XCTUnwrap(SpringRest(mass: 1, stiffness: 2, damping: 2, displacement: 1e150, initialVelocity: -1e150))
+        guard case let .settled(time) = spring.restTime(displacementTolerance: 1e-200, speedTolerance: 1e150) else {
+            return XCTFail("Missing finite rest time")
+        }
+        XCTAssertEqual(time, 350 * log(10.0), accuracy: 1e-10)
     }
 
     func testRestTimeIsIndependentOfDisplacementUnits() throws {
