@@ -1,0 +1,160 @@
+name: Verify current TiltShift targets on Windows
+on:
+  push:
+    branches: [dot-tiltshift-4829-windows-focused]
+    paths:
+      - '.github/workflows/tiltshift-4829-windows-focused.yml'
+      - '.dot-tiltshift/TiltShift-current-private.patch'
+concurrency:
+  group: tiltshift-4829-windows-focused-${{ github.ref }}
+  cancel-in-progress: false
+permissions:
+  contents: read
+jobs:
+  portable:
+    name: Actual portable TiltShift and 3D physics on Windows
+    runs-on: windows-latest
+    timeout-minutes: 80
+    env:
+      OFFICIAL_BASE: 4829e2930996eec546d89ab36474ee14e5fb095b
+      OVERLAY_SHA: 3ec25d7c6b51f2d120f20a15612784240ed41b315054fc42bf4391a286abed20
+      KERNEL_SHA: 02d2c0ea774343ea8b7a4c47e2d7101d36af2654d6630c71286743c0f81070b6
+      MANIFEST_BLOB: 4ae8819d88c1f4c85fb58bd5ffa446b6292d7209
+      LOOM_PORTABLE: '1'
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+        with:
+          ref: ${{ github.sha }}
+          path: overlay
+          persist-credentials: false
+      - name: Verify published overlay and fetch exact official base without credentials
+        shell: bash
+        run: |
+          set -euo pipefail
+          test "$GITHUB_REF" = refs/heads/dot-tiltshift-4829-windows-focused
+          test "$(git -C overlay rev-parse HEAD)" = "$GITHUB_SHA"
+          [[ "$OFFICIAL_BASE" =~ ^[0-9a-f]{40}$ ]]
+          [[ "$OVERLAY_SHA" =~ ^[0-9a-f]{64}$ ]]
+          root=$(pwd -P)
+          hash256() { if command -v sha256sum >/dev/null 2>&1; then sha256sum "$1"; else shasum -a 256 "$1"; fi; }
+          : > "$root/empty-gitconfig"
+          overlay="$root/reviewed.patch"
+          git -C overlay cat-file blob "$GITHUB_SHA:.dot-tiltshift/TiltShift-current-private.patch" > "$overlay"
+          test "$(hash256 "$overlay" | cut -d' ' -f1)" = "$OVERLAY_SHA"
+          mkdir upstream
+          git -C upstream init
+          git -C upstream config core.autocrlf false
+          git -C upstream config core.eol lf
+          env -u GITHUB_TOKEN -u GH_TOKEN GIT_TERMINAL_PROMPT=0 GIT_CONFIG_NOSYSTEM=1 GIT_CONFIG_GLOBAL="$root/empty-gitconfig" git -C upstream -c credential.helper= -c credential.interactive=never -c http.extraHeader= fetch --no-tags --depth=1 https://github.com/TelegramMessenger/Loom.git "$OFFICIAL_BASE"
+          git -C upstream checkout --detach FETCH_HEAD
+          test "$(git -C upstream rev-parse HEAD)" = "$OFFICIAL_BASE"
+          git -C upstream diff --exit-code
+          git -C upstream apply --check --whitespace=error-all "$overlay"
+          bash upstream/scripts/unsafe-diff.sh - < "$overlay"
+          git -C upstream apply --whitespace=error-all "$overlay"
+          git -C upstream diff --check
+          cat > "$root/candidate.sha256" <<'HASHES'
+          6c941432aa1242f0adfe87ba84270adde04f4dac5fd56be3b4f0c17d22de22f7  Devkit/desktop/README.md
+          82fce34a19570a5cd74e4ad1f6d84d4a06d668e623f6e931cd36047b95ff17ae  Sources/Loom3D/Portable/SceneDriver3D.swift
+          6d19ea62cf20fe0b80ad935eac794c25490cf12d8d97f86b9d62125b4ce765c9  Sources/Loom3D/Portable/SceneRaster3D.swift
+          2e00372bfe782a8583a43425156ce5a205d754da4c8b2b710df9c9aecc4b63df  Sources/Loom3D/Portable/TiltShift3D.swift
+          02d2c0ea774343ea8b7a4c47e2d7101d36af2654d6630c71286743c0f81070b6  Sources/Loom3D/Portable/TiltShiftRaster3D.swift
+          e7ddcce86535846406d6faefe456b01e72275af31038d7e53c79294bb2cb1f97  Sources/Loom3D/Renderer3D.swift
+          d47f18602b7f4c1a4dfa045b0e2a7a9a34e2e87888b7c05be53f00895fe5d4da  Tests/Loom3DPortableTests/TiltShiftDriverTests.swift
+          8581de887bae5f534b7d85112223cfb643e5de54588208ae8c8108d7abd5b835  Tests/Loom3DPortableTests/TiltShiftLifecycleTests.swift
+          3b46bbb42105e911c4eef6b20a1089133c0c6c835452929a973df3d749fe6403  Tests/Loom3DPortableTests/TiltShiftParallelTests.swift
+          28d80c5afa9a9c65896209bf0f898661468645103cea79607bb0beb9a433469b  Tests/Loom3DPortableTests/TiltShiftRasterTests.swift
+          d31bc7d9c000112476a1b4e010c7ed2153edb9cf6623acfece57980cb6447004  Tests/Loom3DTests/TiltShiftMetalParityTests.swift
+          6fb5cc4d4379866910b7fbe94224c53938a73954f6e54afced24619837561ba8  docs/loom3d.md
+          HASHES
+          (cd upstream; sha256sum -c "$root/candidate.sha256")
+          test ! -e upstream/Sources/Loom3D/TiltShift3D.swift
+          test "$(git -C upstream hash-object Tests/Loom3DPortableTests/SceneDriver3DTests.swift)" = da71feb43329b8209e0ef7a124574bf720bed1cb
+          test "$(hash256 upstream/Sources/Loom3D/Portable/TiltShiftRaster3D.swift | cut -d' ' -f1)" = "$KERNEL_SHA"
+          test "$(git -C upstream hash-object Package.swift)" = "$MANIFEST_BLOB"
+          git -C upstream status --short
+          printf 'Official base %s\nOverlay commit %s\nPatch SHA256 %s\nKernel SHA256 %s\n' "$OFFICIAL_BASE" "$GITHUB_SHA" "$OVERLAY_SHA" "$KERNEL_SHA"
+      - uses: compnerd/gha-setup-swift@57fe462cd3c7b05ae8fcff79b00719312e305257
+        with:
+          swift-version: swift-6.2.3-release
+          swift-build: 6.2.3-RELEASE
+      - name: Test actual portable 3D targets with bounded build concurrency
+        shell: bash
+        working-directory: upstream
+        run: |
+          set -euo pipefail
+          root=$(cd .. && pwd -P)
+          logs="$root/tilt-windows-focused"
+          mkdir "$logs"
+          swift --version | tee "$logs/swift-version.log"
+          grep -E 'Swift version 6\.2\.3([ .(-]|$)' "$logs/swift-version.log"
+          grep -E '^Target: x86_64-unknown-windows-msvc' "$logs/swift-version.log"
+          test "$(git hash-object Package.swift)" = "$MANIFEST_BLOB"
+          git status --porcelain --untracked-files=all > "$logs/overlay-before.status"
+          git diff --binary > "$root/overlay-before.diff"
+          cp Package.swift "$root/official-manifest.swift"
+          restore_manifest() {
+            cp "$root/official-manifest.swift" Package.swift
+            test "$(git hash-object Package.swift)" = "$MANIFEST_BLOB"
+            git status --porcelain --untracked-files=all > "$logs/overlay-after.status"
+            cmp "$logs/overlay-before.status" "$logs/overlay-after.status"
+            git diff --binary > "$root/overlay-after.diff"
+            cmp "$root/overlay-before.diff" "$root/overlay-after.diff"
+            sha256sum -c "$root/candidate.sha256"
+            test ! -e Sources/Loom3D/TiltShift3D.swift
+            test "$(git hash-object Tests/Loom3DPortableTests/SceneDriver3DTests.swift)" = da71feb43329b8209e0ef7a124574bf720bed1cb
+          }
+          trap restore_manifest EXIT
+          swift package dump-package > "$logs/portable-manifest-before.json"
+          cat >> Package.swift <<'SWIFT'
+
+          package.targets.removeAll { $0.type == .test && !["Loom3DPortableTests", "Loom3DPhysicsTests"].contains($0.name) }
+          SWIFT
+          swift package dump-package > "$logs/portable-manifest-focused.json"
+          python - "$logs" <<'PY'
+          import json, pathlib, sys
+          logs = pathlib.Path(sys.argv[1])
+          before = json.loads((logs / "portable-manifest-before.json").read_text())
+          after = json.loads((logs / "portable-manifest-focused.json").read_text())
+          keep = {"Loom3DPortableTests", "Loom3DPhysicsTests"}
+          assert {t["name"] for t in after["targets"] if t["type"] == "test"} == keep
+          assert keep.issubset({t["name"] for t in before["targets"] if t["type"] == "test"})
+          expected = dict(before)
+          expected["targets"] = [t for t in before["targets"] if t["type"] != "test" or t["name"] in keep]
+          assert after == expected, "Only unrelated test targets may be removed; all product targets/dependencies must match"
+          print("Diagnostic only: unchanged portable product graph, Loom3DPortableTests and Loom3DPhysicsTests; unrelated root tests not built/run")
+          PY
+          printf 'Official manifest blob %s\nPrior full Windows job 159027854793 had a generic fatalError before compiling Loom3D; no XCTest started.\n' "$MANIFEST_BLOB" | tee "$logs/focus-scope.log"
+          set +e
+          MSYS2_ARG_CONV_EXCL=/STACK: swift test --jobs 2 -v -Xlinker /STACK:8388608 --filter 'Loom3DPortableTests|Loom3DPhysicsTests' > "$logs/tilt-portable.log" 2>&1
+          rc=$?
+          set -e
+          if [[ $rc -ne 0 ]]; then
+            grep -Ei 'error:|failed|fatal|terminated|exit code|stack dump' "$logs/tilt-portable.log" | tail -n 100 || true
+            tail -n 80 "$logs/tilt-portable.log"
+            exit "$rc"
+          fi
+          grep -E 'Test Suite .*passed|Executed .* test|Complete image comparison' "$logs/tilt-portable.log"
+          for test_name in \
+            testSceneTiltShiftBlursEdgesWithoutChangingBandAlphaOrRest \
+            testReleaseResizeAndInvalidTargetRecoverTheEffect \
+            testTiltShiftConfigurationAndSharedPyramidSizes \
+            testReusedPyramidAcrossResizeAndAnimationMatchesFresh \
+            testInvalidRequestsAndInsufficientScratchFailAtomically \
+            testParallelMatchesConstrainedSerialWithPartialBandsAndOddExtents \
+            testDirectShaderOracleOddEvenOneAndMultipleLevels \
+            testClampToEdgeAndAsymmetricFocus \
+            testFourByFourCornerImpulseHasExactUNORMGolden \
+            testConstantColorAndVaryingAlphaStayExactlyUnchanged \
+            testInvalidMutatedFrameReleasesAndLeavesInputUntouched \
+            testPersistentPyramidChangingLevelCountNeverUsesStalePixels \
+            testNoEffectTinyTargetsAndBudgetDoNotModifyInput; do
+            grep -E "Test Case .*${test_name}.*passed" "$logs/tilt-portable.log"
+          done
+          grep -E "Test Suite .*ScenePhysics3DTests.*passed" "$logs/tilt-portable.log"
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        if: always()
+        with:
+          name: tilt-4829-windows-focused
+          path: tilt-windows-focused/
+          if-no-files-found: warn
