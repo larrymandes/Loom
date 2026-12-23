@@ -1,0 +1,89 @@
+name: Verify TiltShift candidate on Intel macOS
+on:
+  push:
+    branches: [dot-tiltshift-macos-intel-verify]
+    paths:
+      - '.github/workflows/tiltshift-macos-intel-verify.yml'
+      - '.dot-tiltshift/TiltShift-portable-private.patch'
+concurrency:
+  group: tiltshift-macos-intel-${{ github.ref }}
+  cancel-in-progress: false
+permissions:
+  contents: read
+jobs:
+  native-macos:
+    name: Actual CPU/Metal pixel parity on Intel macOS
+    runs-on: macos-26-intel
+    timeout-minutes: 80
+    env:
+      OFFICIAL_BASE: b2149cd6c34d9984e448d03cdf768cc1ed845780
+      OVERLAY_SHA: f7eef817bbe2c210704bbb12227d9da2ea070bb0ad83264ff7c6a3addd7f5c0f
+      KERNEL_SHA: 02d2c0ea774343ea8b7a4c47e2d7101d36af2654d6630c71286743c0f81070b6
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+        with:
+          ref: ${{ github.sha }}
+          path: overlay
+          persist-credentials: false
+      - name: Verify published overlay and fetch exact official base without credentials
+        shell: bash
+        run: |
+          set -euo pipefail
+          test "$GITHUB_REF" = refs/heads/dot-tiltshift-macos-intel-verify
+          test "$(git -C overlay rev-parse HEAD)" = "$GITHUB_SHA"
+          [[ "$OFFICIAL_BASE" =~ ^[0-9a-f]{40}$ ]]
+          [[ "$OVERLAY_SHA" =~ ^[0-9a-f]{64}$ ]]
+          root=$(pwd -P)
+          hash256() { if command -v sha256sum >/dev/null 2>&1; then sha256sum "$1"; else shasum -a 256 "$1"; fi; }
+          : > "$root/empty-gitconfig"
+          overlay="$root/reviewed.patch"
+          git -C overlay cat-file blob "$GITHUB_SHA:.dot-tiltshift/TiltShift-portable-private.patch" > "$overlay"
+          test "$(hash256 "$overlay" | cut -d' ' -f1)" = "$OVERLAY_SHA"
+          mkdir upstream
+          git -C upstream init
+          git -C upstream config core.autocrlf false
+          git -C upstream config core.eol lf
+          env -u GITHUB_TOKEN -u GH_TOKEN GIT_TERMINAL_PROMPT=0 GIT_CONFIG_NOSYSTEM=1 GIT_CONFIG_GLOBAL="$root/empty-gitconfig" git -C upstream -c credential.helper= -c credential.interactive=never -c http.extraHeader= fetch --no-tags --depth=1 https://github.com/TelegramMessenger/Loom.git "$OFFICIAL_BASE"
+          git -C upstream checkout --detach FETCH_HEAD
+          test "$(git -C upstream rev-parse HEAD)" = "$OFFICIAL_BASE"
+          git -C upstream diff --exit-code
+          git -C upstream apply --check --whitespace=error-all "$overlay"
+          git -C upstream apply --whitespace=error-all "$overlay"
+          git -C upstream diff --check
+          test "$(hash256 upstream/Sources/Loom3D/Portable/TiltShiftRaster3D.swift | cut -d' ' -f1)" = "$KERNEL_SHA"
+          git -C upstream status --short
+          printf 'Official base %s\nOverlay commit %s\nPatch SHA256 %s\nKernel SHA256 %s\n' "$OFFICIAL_BASE" "$GITHUB_SHA" "$OVERLAY_SHA" "$KERNEL_SHA"
+      - name: Select stock Xcode and Metal compiler
+        run: |
+          set -euo pipefail
+          test "$(uname -m)" = x86_64
+          test -d /Applications/Xcode_26.2.app
+          sudo xcode-select --switch /Applications/Xcode_26.2.app
+          xcodebuild -version
+          xcrun -f metal || xcodebuild -downloadComponent MetalToolchain
+          xcrun -f metal
+      - uses: swift-actions/setup-swift@364295d9c23900ce04d4e5cc708387921b4e50f9
+        with:
+          swift-version: '6.2.3'
+      - name: Native test (no portable-only mode)
+        shell: bash
+        working-directory: upstream
+        run: |
+          set -o pipefail
+          swift --version | tee swift-version.log
+          grep -E 'Swift version 6\.2\.3([ .(-]|$)' swift-version.log
+          grep -E '^Target: x86_64-apple-macosx' swift-version.log
+          unset LOOM_PORTABLE
+          swift test --filter 'TiltShiftMetalParityTests|TiltShiftTests' -Xswiftc -Xfrontend -Xswiftc -disable-round-trip-debug-types 2>&1 | tee tilt-native.log
+          if grep -E 'testPortableMatchesMetalOnRawTextures.*skipped|Metal unavailable: CPU/Metal pixel parity not verified' tilt-native.log; then
+            echo 'Native Metal parity is NOT VERIFIED on this runner' >&2
+            exit 1
+          fi
+          grep -E 'Test Case .*testPortableMatchesMetalOnRawTextures.*passed' tilt-native.log
+          grep 'TiltShift CPU/Metal on ' tilt-native.log
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        if: always()
+        with:
+          name: tilt-native-macos-intel
+          path: upstream/tilt-native.log
+          if-no-files-found: warn
