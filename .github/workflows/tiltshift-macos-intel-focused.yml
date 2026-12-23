@@ -1,0 +1,150 @@
+name: Verify native TiltShift targets on Intel macOS
+on:
+  push:
+    branches: [dot-tiltshift-macos-intel-focused]
+    paths:
+      - '.github/workflows/tiltshift-macos-intel-focused.yml'
+      - '.dot-tiltshift/TiltShift-portable-private.patch'
+concurrency:
+  group: tiltshift-macos-intel-focused-${{ github.ref }}
+  cancel-in-progress: false
+permissions:
+  contents: read
+jobs:
+  native-macos:
+    name: Native Scene3D target and actual CPU/Metal parity on Intel macOS
+    runs-on: macos-26-intel
+    timeout-minutes: 80
+    env:
+      OFFICIAL_BASE: b2149cd6c34d9984e448d03cdf768cc1ed845780
+      OVERLAY_SHA: f7eef817bbe2c210704bbb12227d9da2ea070bb0ad83264ff7c6a3addd7f5c0f
+      KERNEL_SHA: 02d2c0ea774343ea8b7a4c47e2d7101d36af2654d6630c71286743c0f81070b6
+      MANIFEST_BLOB: 3252b7433801337c8cf7090aef3d8537970545a5
+      UNRELATED_TEST_BLOB: 9fbdc15b3f203f7179cbd47500ad06ae739b046a
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+        with:
+          ref: ${{ github.sha }}
+          path: overlay
+          persist-credentials: false
+      - name: Verify published overlay and fetch exact official base without credentials
+        shell: bash
+        run: |
+          set -euo pipefail
+          test "$GITHUB_REF" = refs/heads/dot-tiltshift-macos-intel-focused
+          test "$(git -C overlay rev-parse HEAD)" = "$GITHUB_SHA"
+          [[ "$OFFICIAL_BASE" =~ ^[0-9a-f]{40}$ ]]
+          [[ "$OVERLAY_SHA" =~ ^[0-9a-f]{64}$ ]]
+          root=$(pwd -P)
+          hash256() { if command -v sha256sum >/dev/null 2>&1; then sha256sum "$1"; else shasum -a 256 "$1"; fi; }
+          : > "$root/empty-gitconfig"
+          overlay="$root/reviewed.patch"
+          git -C overlay cat-file blob "$GITHUB_SHA:.dot-tiltshift/TiltShift-portable-private.patch" > "$overlay"
+          test "$(hash256 "$overlay" | cut -d' ' -f1)" = "$OVERLAY_SHA"
+          mkdir upstream
+          git -C upstream init
+          git -C upstream config core.autocrlf false
+          git -C upstream config core.eol lf
+          env -u GITHUB_TOKEN -u GH_TOKEN GIT_TERMINAL_PROMPT=0 GIT_CONFIG_NOSYSTEM=1 GIT_CONFIG_GLOBAL="$root/empty-gitconfig" git -C upstream -c credential.helper= -c credential.interactive=never -c http.extraHeader= fetch --no-tags --depth=1 https://github.com/TelegramMessenger/Loom.git "$OFFICIAL_BASE"
+          git -C upstream checkout --detach FETCH_HEAD
+          test "$(git -C upstream rev-parse HEAD)" = "$OFFICIAL_BASE"
+          git -C upstream diff --exit-code
+          git -C upstream apply --check --whitespace=error-all "$overlay"
+          git -C upstream apply --whitespace=error-all "$overlay"
+          git -C upstream diff --check
+          test "$(hash256 upstream/Sources/Loom3D/Portable/TiltShiftRaster3D.swift | cut -d' ' -f1)" = "$KERNEL_SHA"
+          test "$(git -C upstream hash-object Package.swift)" = "$MANIFEST_BLOB"
+          test "$(git -C upstream hash-object Tests/LoomUITests/GPUIMirrorTracksTests.swift)" = "$UNRELATED_TEST_BLOB"
+          git -C upstream status --short
+          printf 'Official base %s\nOverlay commit %s\nPatch SHA256 %s\nKernel SHA256 %s\n' "$OFFICIAL_BASE" "$GITHUB_SHA" "$OVERLAY_SHA" "$KERNEL_SHA"
+      - name: Select stock Xcode and Metal compiler
+        run: |
+          set -euo pipefail
+          test "$(uname -m)" = x86_64
+          test -d /Applications/Xcode_26.2.app
+          sudo xcode-select --switch /Applications/Xcode_26.2.app
+          xcodebuild -version
+          xcrun -f metal || xcodebuild -downloadComponent MetalToolchain
+          xcrun -f metal
+      - uses: swift-actions/setup-swift@364295d9c23900ce04d4e5cc708387921b4e50f9
+        with:
+          swift-version: '6.2.3'
+      - name: Test native Scene3D targets in an ephemeral focused manifest
+        shell: bash
+        working-directory: upstream
+        run: |
+          set -euo pipefail
+          root=$(cd .. && pwd -P)
+          logs="$root/tilt-native-focused"
+          mkdir "$logs"
+          unset LOOM_PORTABLE
+          swift --version | tee "$logs/swift-version.log"
+          grep -E 'Swift version 6\.2\.3([ .(-]|$)' "$logs/swift-version.log"
+          grep -E '^Target: x86_64-apple-macosx' "$logs/swift-version.log"
+          test "$(git hash-object Package.swift)" = "$MANIFEST_BLOB"
+          test "$(git hash-object Tests/LoomUITests/GPUIMirrorTracksTests.swift)" = "$UNRELATED_TEST_BLOB"
+          git status --porcelain --untracked-files=all > "$logs/overlay-before.status"
+          git diff --binary > "$root/overlay-before.diff"
+          cp Package.swift "$root/official-manifest.swift"
+          restore_manifest() {
+            cp "$root/official-manifest.swift" Package.swift
+            test "$(git hash-object Package.swift)" = "$MANIFEST_BLOB"
+            test "$(git hash-object Tests/LoomUITests/GPUIMirrorTracksTests.swift)" = "$UNRELATED_TEST_BLOB"
+            git status --porcelain --untracked-files=all > "$logs/overlay-after.status"
+            cmp "$logs/overlay-before.status" "$logs/overlay-after.status"
+            git diff --binary > "$root/overlay-after.diff"
+            cmp "$root/overlay-before.diff" "$root/overlay-after.diff"
+          }
+          trap restore_manifest EXIT
+          swift package dump-package > "$logs/native-manifest-before.json"
+          cat >> Package.swift <<'SWIFT'
+
+          package.targets.removeAll { $0.type == .test && !["Loom3DTests", "Loom3DPortableTests"].contains($0.name) }
+          SWIFT
+          swift package dump-package > "$logs/native-manifest-focused.json"
+          python3 - "$logs" <<'PY'
+          import json, pathlib, sys
+          logs = pathlib.Path(sys.argv[1])
+          before = json.loads((logs / "native-manifest-before.json").read_text())
+          after = json.loads((logs / "native-manifest-focused.json").read_text())
+          keep = {"Loom3DTests", "Loom3DPortableTests"}
+          assert {t["name"] for t in after["targets"] if t["type"] == "test"} == keep
+          assert any(t["name"] == "LoomUITests" and t["type"] == "test" for t in before["targets"])
+          expected = dict(before)
+          expected["targets"] = [t for t in before["targets"] if t["type"] != "test" or t["name"] in keep]
+          assert after == expected, "Only unrelated test targets may be removed; all product targets/dependencies must match"
+          print("Diagnostic only: unchanged native product graph, Loom3DTests and Loom3DPortableTests; unrelated root tests not built/run")
+          PY
+          printf 'Official manifest blob %s\nUnchanged baseline failing test blob %s\nPrior full native job 159021357663 failed solely compiling LoomUITests/GPUIMirrorTracksTests.swift:55:16; no XCTest started.\n' "$MANIFEST_BLOB" "$UNRELATED_TEST_BLOB" | tee "$logs/focus-scope.log"
+          swift test --filter 'TiltShift' -Xswiftc -Xfrontend -Xswiftc -disable-round-trip-debug-types 2>&1 | tee "$logs/tilt-native.log"
+          if grep -E 'testPortableMatchesMetalOnRawTextures.*skipped|Metal unavailable: CPU/Metal pixel parity not verified' "$logs/tilt-native.log"; then
+            echo 'Native Metal parity is NOT VERIFIED on this runner' >&2
+            exit 1
+          fi
+          grep -E 'Test Case .*testPortableMatchesMetalOnRawTextures.*passed' "$logs/tilt-native.log"
+          test "$(grep -c 'TiltShift CPU/Metal on ' "$logs/tilt-native.log")" = 4
+          for test_name in \
+            testTheArgumentCompilesParsesAndClamps \
+            testTheBandStaysSharpTheEdgesBlurAndOffCostsNothing \
+            testHiddenScenesReleaseTheLevelsAndAsciiFramesBlurAfterTheGlyphPass \
+            testSceneTiltShiftBlursEdgesWithoutChangingBandAlphaOrRest \
+            testReleaseResizeAndInvalidTargetRecoverTheEffect \
+            testTiltShiftConfigurationAndSharedPyramidSizes \
+            testReusedPyramidAcrossResizeAndAnimationMatchesFresh \
+            testInvalidRequestsAndInsufficientScratchFailAtomically \
+            testParallelMatchesConstrainedSerialWithPartialBandsAndOddExtents \
+            testDirectShaderOracleOddEvenOneAndMultipleLevels \
+            testClampToEdgeAndAsymmetricFocus \
+            testFourByFourCornerImpulseHasExactUNORMGolden \
+            testConstantColorAndVaryingAlphaStayExactlyUnchanged \
+            testInvalidMutatedFrameReleasesAndLeavesInputUntouched \
+            testPersistentPyramidChangingLevelCountNeverUsesStalePixels \
+            testNoEffectTinyTargetsAndBudgetDoNotModifyInput; do
+            grep -E "Test Case .*${test_name}.*passed" "$logs/tilt-native.log"
+          done
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        if: always()
+        with:
+          name: tilt-native-macos-intel-focused
+          path: tilt-native-focused/
+          if-no-files-found: warn

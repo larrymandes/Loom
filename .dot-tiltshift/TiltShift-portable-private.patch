@@ -1,0 +1,1238 @@
+diff --git a/Devkit/desktop/README.md b/Devkit/desktop/README.md
+--- a/Devkit/desktop/README.md
++++ b/Devkit/desktop/README.md
+@@ -81,7 +81,7 @@
+ 
+ ## 3D scenes
+ 
+-`Scene3D` is drawn on the CPU on Linux and Windows, with four samples per pixel and the camera, light and fog formulas of the Metal renderer. `Mesh`, `Voxels`, `Model` and `Terrain` cast and receive [directional shadows](../../docs/loom3d.md). The renderer skips `.ascii`, glyph materials, grass, particles, emitters, linear light, tilt-shift, `Panel3D`, physics and `g3d` functions. Shader materials draw as `lambert`, `mist`, `vignette`, `cloudShadows` and `idleFps` are ignored, and a picture is at most 2048 px on its longest side. A `Model` needs a payload that the host registered with `ModelLibrary`. A scene at rest asks for no frames, a removed or hidden one gives back its buffers, and a scene that takes long to draw runs at 30, 20, 10 or fewer frames a second. The host reports no key releases, so `on key(code, down)` only runs with `down` true.
++`Scene3D` is drawn on the CPU on Linux and Windows, with four samples per pixel and the camera, light and fog formulas of the Metal renderer. `Mesh`, `Voxels`, `Model` and `Terrain` cast and receive [directional shadows](../../docs/loom3d.md). The renderer skips `.ascii`, glyph materials, grass, particles, emitters, linear light, `Panel3D`, physics and `g3d` functions. Shader materials draw as `lambert`, `mist`, `vignette`, `cloudShadows` and `idleFps` are ignored, and a picture is at most 2048 px on its longest side. A `Model` needs a payload that the host registered with `ModelLibrary`. A scene at rest asks for no frames, a removed or hidden one gives back its buffers, and a scene that takes long to draw runs at 30, 20, 10 or fewer frames a second. `tiltShift` is supported for non-linear scenes with the shared blur levels; when disabled or hidden its buffers are released, and insufficient memory leaves the frame unblurred. The host reports no key releases, so `on key(code, down)` only runs with `down` true.
+ 
+ ## Bent edge
+ 
+diff --git a/Sources/Loom3D/Portable/SceneDriver3D.swift b/Sources/Loom3D/Portable/SceneDriver3D.swift
+--- a/Sources/Loom3D/Portable/SceneDriver3D.swift
++++ b/Sources/Loom3D/Portable/SceneDriver3D.swift
+@@ -8,6 +8,8 @@
+ 
+     let scene = Scene3DModel()
+     private let raster = SceneRaster3D()
++    private var tiltShift: TiltShift3D?
++    private var tiltRaster: TiltShiftRaster3D?
+     private let tick: ((Double) -> Void)?
+     private weak var container: Element?
+     private var spec = Value.null
+@@ -63,6 +65,7 @@
+         if changed, !scene.swayNodes.isEmpty { stirred = true }
+         if element.frame.size != size {
+             size = element.frame.size
++            if !size.width.isFinite || !size.height.isFinite || size.width < 1 || size.height < 1 { tiltRaster = nil }
+             needsDraw = true
+         }
+     }
+@@ -79,6 +82,8 @@
+         view.triangles = scene.limits.triangles
+         view.shadows = SceneShadows3D(fields)
+         linear = fields?["linear"]?.isTruthy ?? false
++        tiltShift = linear ? nil : TiltShift3D(fields?["tiltShift"])
++        if tiltShift == nil { tiltRaster = nil }
+         scene.wind = Scene3DModel.wind(fields?["fields"] ?? .null)
+         paused = fields?["paused"]?.isTruthy ?? false
+         let ticked = ticking
+@@ -123,8 +128,9 @@
+ 
+     @discardableResult
+     public func draw(width: Int, height: Int) -> Bool {
+-        guard size.width >= 1, size.height >= 1 else { return false }
++        guard size.width.isFinite, size.height.isFinite, size.width >= 1, size.height >= 1 else { tiltRaster = nil; return false }
+         if width == raster.width, height == raster.height, !raster.pixels.isEmpty, !needsDraw { return false }
++        if width != raster.width || height != raster.height { tiltRaster = nil }
+         let start = DispatchTime.now().uptimeNanoseconds
+         if needsUpdate { scene.update() }
+         needsUpdate = false
+@@ -132,7 +138,15 @@
+         look(after: unseen)
+         unseen = 0
+         needsDraw = false
+-        guard raster.draw(scene, view, width: width, height: height) else { return false }
++        guard raster.draw(scene, view, width: width, height: height) else { tiltRaster = nil; needsDraw = true; return false }
++        if let effect = tiltShift {
++            let pass = tiltRaster ?? TiltShiftRaster3D()
++            let frame = TiltShiftFrame(effect: effect, pixelsPerPoint: Float(CGFloat(width) / size.width))
++            let budget = max(0, scene.limits.textureBytes - raster.bytes)
++            if raster.postprocess({ pass.apply(frame, width: width, height: height, pixels: &$0, byteLimit: budget) }) {
++                tiltRaster = pass
++            } else { tiltRaster = nil }
++        }
+         drawMs = Double(DispatchTime.now().uptimeNanoseconds - start) / 1e6
+         return true
+     }
+@@ -170,10 +184,11 @@
+ 
+     public func release() {
+         raster.release()
++        tiltRaster = nil
+         needsDraw = true
+     }
+ 
+-    public var bufferBytes: Int { raster.bytes }
++    public var bufferBytes: Int { raster.bytes + (tiltRaster?.bytes ?? 0) }
+ 
+     private static func arguments(_ id: String, _ point: F3) -> [Value] {
+         [.string(id), Scene3DModel.rounded(point.x), Scene3DModel.rounded(point.y), Scene3DModel.rounded(point.z)]
+diff --git a/Sources/Loom3D/Portable/SceneRaster3D.swift b/Sources/Loom3D/Portable/SceneRaster3D.swift
+--- a/Sources/Loom3D/Portable/SceneRaster3D.swift
++++ b/Sources/Loom3D/Portable/SceneRaster3D.swift
+@@ -31,6 +31,8 @@
+             + frame.vertices.capacity * MemoryLayout<RasterVertex3D>.stride
+             + frame.triangles.capacity * MemoryLayout<RasterTriangle3D>.stride + frame.bands.reduce(0) { $0 + $1.capacity * 4 }
+     }
++
++    func postprocess(_ body: (inout [UInt8]) -> Bool) -> Bool { body(&pixels) }
+ 
+     func release() {
+         (frame, lanes, pixels) = (RasterFrame3D(), [], [])
+diff --git a/Sources/Loom3D/Portable/TiltShift3D.swift b/Sources/Loom3D/Portable/TiltShift3D.swift
+new file mode 100644
+--- /dev/null
++++ b/Sources/Loom3D/Portable/TiltShift3D.swift
+@@ -0,0 +1,80 @@
++import Foundation
++import LoomCore
++import LoomSIMD
++
++struct TiltShift3D: Equatable {
++    var focus: Float
++    var band: Float
++    var blur: Float
++
++    static let maxBlur: Float = 24
++    static let maxLevels = 6
++    static let levelSigma: [Float] = [0, 2.0, 4.47, 9.17, 18.44, 36.93, 73.9]
++
++    init(focus: Float, band: Float, blur: Float) {
++        self.focus = focus.clamped(0...1)
++        self.band = band.clamped(0...0.5)
++        self.blur = blur.clamped(0...Self.maxBlur)
++    }
++
++    init?(_ value: Value?) {
++        guard let list = value?.asList, list.count == 3 else { return nil }
++        self.init(focus: Scene3DModel.float(list[0], 0.5), band: Scene3DModel.float(list[1], 0.1), blur: Scene3DModel.float(list[2], 0))
++        guard blur > 0, focus - band > 0 || focus + band < 1 else { return nil }
++    }
++
++    func ramp(atY y: Float) -> Float {
++        let offset = y - focus
++        let distance = offset < 0 ? (-offset - band) / max(focus - band, 1e-4) : (offset - band) / max(1 - focus - band, 1e-4)
++        let t = distance.clamped(0...1)
++        return t * t * (3 - 2 * t)
++    }
++
++    func sigma(atY y: Float, pixelsPerPoint: Float) -> Float {
++        blur * pixelsPerPoint * ramp(atY: y)
++    }
++
++    static func level(forSigma sigma: Float) -> Float {
++        var level: Float = 0
++        for k in 0 ..< maxLevels where sigma > levelSigma[k] {
++            let lo = levelSigma[k], hi = levelSigma[k + 1]
++            level = Float(k) + ((sigma * sigma - lo * lo) / (hi * hi - lo * lo)).clamped(0...1)
++        }
++        return level
++    }
++
++    static func levelCount(sigma: Float, width: Int, height: Int) -> Int {
++        guard sigma > 0, width >= 4, height >= 4 else { return 0 }
++        var count = 0
++        var w = width, h = height
++        while count < maxLevels, w >= 4, h >= 4 {
++            w = (w + 1) / 2
++            h = (h + 1) / 2
++            count += 1
++            if levelSigma[count] >= sigma { break }
++        }
++        return count
++    }
++
++    static func levelSizes(width: Int, height: Int, count: Int) -> [SIMD2<Int>] {
++        var w = width, h = height
++        return (0..<max(0, min(count, maxLevels))).map { _ in
++            w = (w + 1) / 2
++            h = (h + 1) / 2
++            return SIMD2(w, h)
++        }
++    }
++
++    func blurredRows(height: Int) -> [Range<Int>] {
++        guard height > 0 else { return [] }
++        let top = min(height, max(0, Int((Float(height) * (focus - band)).rounded(.up)) + 1))
++        let bottom = min(height, max(0, Int((Float(height) * (focus + band)).rounded(.down)) - 1))
++        if top >= bottom { return [0 ..< height] }
++        return [0 ..< top, bottom ..< height].filter { !$0.isEmpty }
++    }
++}
++
++struct TiltShiftFrame {
++    var effect: TiltShift3D
++    var pixelsPerPoint: Float
++}
+diff --git a/Sources/Loom3D/Portable/TiltShiftRaster3D.swift b/Sources/Loom3D/Portable/TiltShiftRaster3D.swift
+new file mode 100644
+--- /dev/null
++++ b/Sources/Loom3D/Portable/TiltShiftRaster3D.swift
+@@ -0,0 +1,281 @@
++import Foundation
++
++final class TiltShiftRaster3D {
++    private static let maxSide = 16_384
++    private static let rowSlots = 6
++    private static let bandRows = 32
++    private static let pixelsPerWorker = 131_072
++    private static let maxWorkers = 6
++
++    private struct Level {
++        let size: SIMD2<Int>
++        var pixels: [UInt8]
++    }
++
++    private var levels: [Level] = []
++    var bytes: Int { levels.reduce(0) { $0 + $1.pixels.capacity } }
++
++    func release() { levels = [] }
++
++    private enum Kernel {
++        case down, up
++        var step: Float { self == .down ? 5.0 / 3.0 : 1 }
++        var edge: Float { self == .down ? 6.0 / 32.0 : 0.25 }
++        var center: Float { self == .down ? 20.0 / 32.0 : 0.5 }
++    }
++
++    private struct Taps {
++        var indices = SIMD8<Int32>(repeating: 0)
++        var weights = SIMD8<Float>(repeating: 0)
++        var count = 0
++
++        mutating func add(_ index: Int, _ weight: Float) {
++            guard weight > 0 else { return }
++            for i in 0..<count where indices[i] == Int32(index) {
++                weights[i] += weight
++                return
++            }
++            indices[count] = Int32(index)
++            weights[count] = weight
++            count += 1
++        }
++
++        func contains(_ index: Int) -> Bool {
++            for i in 0..<count where Int(indices[i]) == index { return true }
++            return false
++        }
++    }
++
++    private static func plan(source: Int, destination: Int, kernel: Kernel) -> [Taps] {
++        (0..<destination).map { coordinate in
++            let uv = (Float(coordinate) + 0.5) / Float(destination)
++            var taps = Taps()
++            for i in -1...1 {
++                let offset = Float(i) * kernel.step / Float(source)
++                let at = (uv + offset) * Float(source) - 0.5
++                let floor = Int(at.rounded(.down)), part = at - Float(floor)
++                let weight = i == 0 ? kernel.center : kernel.edge
++                taps.add(max(0, min(source - 1, floor)), weight * (1 - part))
++                taps.add(max(0, min(source - 1, floor + 1)), weight * part)
++            }
++            return taps
++        }
++    }
++
++    private static func quantize(_ value: Float) -> UInt8 {
++        UInt8(max(0, min(255, value)).rounded(.toNearestOrEven))
++    }
++
++    #if !os(Linux) && !os(Windows)
++    private static func color(_ p: [UInt8], _ index: Int) -> SIMD4<Float> {
++        SIMD4(Float(p[index]), Float(p[index + 1]), Float(p[index + 2]), Float(p[index + 3]))
++    }
++    #else
++    private static func color(_ p: Span<UInt8>, _ index: Int) -> SIMD4<Float> {
++        SIMD4(Float(p[index]), Float(p[index + 1]), Float(p[index + 2]), Float(p[index + 3]))
++    }
++    #endif
++
++    private static func noise(x: Int, y: Int) -> Float {
++        func fract(_ x: Float) -> Float { x - x.rounded(.down) }
++        let dot = (Float(x) + 0.5) * 0.06711056 + (Float(y) + 0.5) * 0.00583715
++        return fract(52.9829189 * fract(dot)) - 0.5
++    }
++
++    private static func filterRows(_ source: [UInt8], size: SIMD2<Int>,
++                                   into target: inout [UInt8], destination: SIMD2<Int>,
++                                   across: [Taps], down: [Taps], rows: [Range<Int>], base: Int,
++                                   scratch: inout [SIMD4<Float>], kernel: Kernel,
++                                   frame: TiltShiftFrame, level: Int, count: Int) {
++        let width = destination.x, height = destination.y
++        #if !os(Linux) && !os(Windows)
++        let input = source
++        #else
++        let input = source.span
++        var rowCache = scratch.mutableSpan
++        var output = target.mutableSpan
++        #endif
++        var stored = [Int](repeating: -1, count: rowSlots)
++        for range in rows {
++            for y in range {
++                let weight: Float
++                if kernel == .down {
++                    weight = 1
++                } else {
++                    let sigma = frame.effect.sigma(atY: (Float(y) + 0.5) / Float(height), pixelsPerPoint: frame.pixelsPerPoint)
++                    let depth = min(Float(count), TiltShift3D.level(forSigma: sigma))
++                    weight = max(0, min(1, depth - Float(level)))
++                    if weight == 0 { continue }
++                }
++                let ys = down[y]
++                var slots = SIMD8<Int32>(repeating: 0)
++                for i in 0..<ys.count {
++                    let sourceY = Int(ys.indices[i])
++                    let slot: Int
++                    if let known = stored.firstIndex(of: sourceY) {
++                        slot = known
++                    } else {
++                        slot = stored.firstIndex { !ys.contains($0) }!
++                        stored[slot] = sourceY
++                        let from = sourceY * size.x * 4, to = slot * width
++                        for x in 0..<width {
++                            let xs = across[x]
++                            var sum = SIMD4<Float>.zero
++                            for j in 0..<xs.count {
++                                let pixel = from + Int(xs.indices[j]) * 4
++                                sum += color(input, pixel) * xs.weights[j]
++                            }
++                            #if !os(Linux) && !os(Windows)
++                            scratch[to + x] = sum
++                            #else
++                            rowCache[to + x] = sum
++                            #endif
++                        }
++                    }
++                    slots[i] = Int32(slot)
++                }
++                for x in 0..<width {
++                    var sum = SIMD4<Float>.zero
++                    #if !os(Linux) && !os(Windows)
++                    for i in 0..<ys.count { sum += scratch[Int(slots[i]) * width + x] * ys.weights[i] }
++                    #else
++                    for i in 0..<ys.count { sum += rowCache[Int(slots[i]) * width + x] * ys.weights[i] }
++                    #endif
++                    let at = ((y - base) * width + x) * 4
++                    if kernel == .down {
++                        #if !os(Linux) && !os(Windows)
++                        for c in 0..<4 { target[at + c] = quantize(sum[c]) }
++                        #else
++                        for c in 0..<4 { output[at + c] = quantize(sum[c]) }
++                        #endif
++                    } else {
++                        let dither: Float = level == 0 ? noise(x: x, y: y) : 0
++                        for c in 0..<3 {
++                            #if !os(Linux) && !os(Windows)
++                            let old = Float(target[at + c])
++                            target[at + c] = quantize((sum[c] + dither) * weight + old * (1 - weight))
++                            #else
++                            let old = Float(output[at + c])
++                            output[at + c] = quantize((sum[c] + dither) * weight + old * (1 - weight))
++                            #endif
++                        }
++                    }
++                }
++            }
++        }
++    }
++
++    private final class Lane {
++        var pixels: [UInt8] = []
++        var scratch: [SIMD4<Float>] = []
++    }
++
++    private static func workerCount(width: Int, height: Int, limit: Int) -> Int {
++        max(1, min(limit, maxWorkers, ProcessInfo.processInfo.activeProcessorCount, width * height / pixelsPerWorker))
++    }
++
++    private static func scratchBytes(width: Int, height: Int, workers: Int) -> Int {
++        let plans = (width + height) * MemoryLayout<Taps>.stride
++        let rows = width * rowSlots * MemoryLayout<SIMD4<Float>>.stride
++        let bandBytes = workers > 1 ? width * bandRows * 4 : 0
++        return plans + workers * (rows + bandBytes + 4096)
++    }
++
++    private static func filter(_ source: [UInt8], size: SIMD2<Int>,
++                               into target: inout [UInt8], destination: SIMD2<Int>,
++                               kernel: Kernel, frame: TiltShiftFrame, level: Int, count: Int, workers: Int, scratchBudget: Int) -> Bool {
++        let width = destination.x, height = destination.y
++        let across = plan(source: size.x, destination: width, kernel: kernel)
++        let down = plan(source: size.y, destination: height, kernel: kernel)
++        let rows = kernel == .down ? [0..<height] : frame.effect.blurredRows(height: height)
++        let countWorkers = workerCount(width: width, height: height, limit: workers)
++        let plansBytes = (across.capacity + down.capacity) * MemoryLayout<Taps>.stride
++        func serial() -> Bool {
++            var scratch = [SIMD4<Float>](repeating: .zero, count: width * rowSlots)
++            guard plansBytes + scratch.capacity * MemoryLayout<SIMD4<Float>>.stride + 4096 <= scratchBudget else { return false }
++            filterRows(source, size: size, into: &target, destination: destination, across: across, down: down,
++                       rows: rows, base: 0, scratch: &scratch, kernel: kernel, frame: frame, level: level, count: count)
++            return true
++        }
++        if countWorkers == 1 { return serial() }
++        var lanes = (0..<countWorkers).map { _ in Lane() }
++        let strideBytes = width * 4
++        for lane in lanes {
++            lane.pixels = Array(repeating: 0, count: bandRows * strideBytes)
++            lane.scratch = Array(repeating: .zero, count: width * rowSlots)
++        }
++        let laneBytes = lanes.reduce(0) { $0 + $1.pixels.capacity + $1.scratch.capacity * MemoryLayout<SIMD4<Float>>.stride + 4096 }
++        guard plansBytes + laneBytes <= scratchBudget else { lanes = []; return serial() }
++        let active = lanes
++        for run in rows {
++            var row = run.lowerBound
++            while row < run.upperBound {
++                let batch = (0..<countWorkers).compactMap { i -> Range<Int>? in
++                    let start = row + i * bandRows
++                    return start < run.upperBound ? start..<min(run.upperBound, start + bandRows) : nil
++                }
++                for (i, band) in batch.enumerated() {
++                    let bytes = (band.lowerBound * strideBytes)..<(band.upperBound * strideBytes)
++                    if kernel == .up { lanes[i].pixels.replaceSubrange(0..<bytes.count, with: target[bytes]) }
++                }
++                DispatchQueue.concurrentPerform(iterations: batch.count) { i in
++                    let lane = active[i], band = batch[i]
++                    filterRows(source, size: size, into: &lane.pixels, destination: destination, across: across, down: down,
++                               rows: [band], base: band.lowerBound, scratch: &lane.scratch, kernel: kernel,
++                               frame: frame, level: level, count: count)
++                }
++                for (i, band) in batch.enumerated() {
++                    let bytes = (band.lowerBound * strideBytes)..<(band.upperBound * strideBytes)
++                    target.replaceSubrange(bytes, with: lanes[i].pixels.prefix(bytes.count))
++                }
++                row = batch.last!.upperBound
++            }
++        }
++        return true
++    }
++
++    @discardableResult
++    func apply(_ frame: TiltShiftFrame, width: Int, height: Int, pixels: inout [UInt8], byteLimit: Int) -> Bool {
++        guard (1...Self.maxSide).contains(width), (1...Self.maxSide).contains(height), pixels.count == width * height * 4,
++              frame.pixelsPerPoint.isFinite, frame.pixelsPerPoint > 0, byteLimit > 0,
++              (0...TiltShift3D.maxBlur).contains(frame.effect.blur), frame.effect.blur > 0,
++              (0...1).contains(frame.effect.focus), (0...0.5).contains(frame.effect.band),
++              frame.effect.focus - frame.effect.band > 0 || frame.effect.focus + frame.effect.band < 1 else { release(); return false }
++        let sigma = frame.effect.blur * frame.pixelsPerPoint
++        guard sigma.isFinite else { release(); return false }
++        let count = TiltShift3D.levelCount(sigma: sigma, width: width, height: height)
++        guard count > 0 else { release(); return false }
++        let sizes = TiltShift3D.levelSizes(width: width, height: height, count: count)
++        let storage = sizes.reduce(0) { $0 + $1.x * $1.y * 4 }
++        guard storage <= byteLimit, Self.scratchBytes(width: width, height: height, workers: 1) <= byteLimit - storage else { release(); return false }
++        let common = zip(levels, sizes).prefix { $0.0.size == $0.1 }.count
++        if common < levels.count { levels.removeLast(levels.count - common) }
++        for size in sizes.dropFirst(common) {
++            levels.append(Level(size: size, pixels: [UInt8](repeating: 0, count: size.x * size.y * 4)))
++        }
++        let retained = bytes
++        guard retained <= byteLimit else { release(); return false }
++        let scratchBudget = byteLimit - retained
++        var workers = Self.workerCount(width: width, height: height, limit: Self.maxWorkers)
++        while workers > 1, Self.scratchBytes(width: width, height: height, workers: workers) > scratchBudget { workers -= 1 }
++        guard Self.scratchBytes(width: width, height: height, workers: workers) <= scratchBudget else { release(); return false }
++        let full = SIMD2(width, height)
++        for k in sizes.indices {
++            let source = k == 0 ? pixels : levels[k - 1].pixels
++            let size = k == 0 ? full : sizes[k - 1]
++            guard Self.filter(source, size: size, into: &levels[k].pixels, destination: sizes[k], kernel: .down,
++                              frame: frame, level: k, count: count, workers: workers, scratchBudget: scratchBudget) else { release(); return false }
++        }
++        for k in sizes.indices.reversed() {
++            let source = levels[k].pixels
++            if k == 0 {
++                guard Self.filter(source, size: sizes[k], into: &pixels, destination: full, kernel: .up,
++                                  frame: frame, level: k, count: count, workers: workers, scratchBudget: scratchBudget) else { release(); return false }
++            } else {
++                guard Self.filter(source, size: sizes[k], into: &levels[k - 1].pixels, destination: sizes[k - 1], kernel: .up,
++                                  frame: frame, level: k, count: count, workers: workers, scratchBudget: scratchBudget) else { release(); return false }
++            }
++        }
++        return true
++    }
++}
+diff --git a/Sources/Loom3D/Renderer3D.swift b/Sources/Loom3D/Renderer3D.swift
+--- a/Sources/Loom3D/Renderer3D.swift
++++ b/Sources/Loom3D/Renderer3D.swift
+@@ -1956,12 +1956,9 @@
+             targetSize = size
+         }
+         if levels.count > count { levels.removeLast(levels.count - count) }
+-        var w = size.x, h = size.y
+-        for k in 0 ..< count {
+-            w = (w + 1) / 2
+-            h = (h + 1) / 2
++        for (k, dimensions) in TiltShift3D.levelSizes(width: size.x, height: size.y, count: count).enumerated() {
+             guard k >= levels.count else { continue }
+-            let d = MTLTextureDescriptor.texture2DDescriptor(pixelFormat: .bgra8Unorm, width: w, height: h, mipmapped: false)
++            let d = MTLTextureDescriptor.texture2DDescriptor(pixelFormat: .bgra8Unorm, width: dimensions.x, height: dimensions.y, mipmapped: false)
+             d.usage = [.renderTarget, .shaderRead]
+             d.storageMode = .private
+             guard let texture = device.makeTexture(descriptor: d) else {
+diff --git a/Sources/Loom3D/TiltShift3D.swift b/Sources/Loom3D/TiltShift3D.swift
+deleted file mode 100644
+--- a/Sources/Loom3D/TiltShift3D.swift
++++ /dev/null
+@@ -1,71 +0,0 @@
+-import Foundation
+-import LoomCore
+-import LoomSIMD
+-
+-struct TiltShift3D: Equatable {
+-    var focus: Float
+-    var band: Float
+-    var blur: Float
+-
+-    static let maxBlur: Float = 24
+-    static let maxLevels = 6
+-    static let levelSigma: [Float] = [0, 2.0, 4.47, 9.17, 18.44, 36.93, 73.9]
+-
+-    init(focus: Float, band: Float, blur: Float) {
+-        self.focus = focus.clamped(0...1)
+-        self.band = band.clamped(0...0.5)
+-        self.blur = blur.clamped(0...Self.maxBlur)
+-    }
+-
+-    init?(_ value: Value?) {
+-        guard let list = value?.asList, list.count == 3 else { return nil }
+-        self.init(focus: Scene3DModel.float(list[0], 0.5), band: Scene3DModel.float(list[1], 0.1), blur: Scene3DModel.float(list[2], 0))
+-        guard blur > 0, focus - band > 0 || focus + band < 1 else { return nil }
+-    }
+-
+-    func ramp(atY y: Float) -> Float {
+-        let offset = y - focus
+-        let distance = offset < 0 ? (-offset - band) / max(focus - band, 1e-4) : (offset - band) / max(1 - focus - band, 1e-4)
+-        let t = distance.clamped(0...1)
+-        return t * t * (3 - 2 * t)
+-    }
+-
+-    func sigma(atY y: Float, pixelsPerPoint: Float) -> Float {
+-        blur * pixelsPerPoint * ramp(atY: y)
+-    }
+-
+-    static func level(forSigma sigma: Float) -> Float {
+-        var level: Float = 0
+-        for k in 0 ..< maxLevels where sigma > levelSigma[k] {
+-            let lo = levelSigma[k], hi = levelSigma[k + 1]
+-            level = Float(k) + ((sigma * sigma - lo * lo) / (hi * hi - lo * lo)).clamped(0...1)
+-        }
+-        return level
+-    }
+-
+-    static func levelCount(sigma: Float, width: Int, height: Int) -> Int {
+-        guard sigma > 0, width >= 4, height >= 4 else { return 0 }
+-        var count = 0
+-        var w = width, h = height
+-        while count < maxLevels, w >= 4, h >= 4 {
+-            w = (w + 1) / 2
+-            h = (h + 1) / 2
+-            count += 1
+-            if levelSigma[count] >= sigma { break }
+-        }
+-        return count
+-    }
+-
+-    func blurredRows(height: Int) -> [Range<Int>] {
+-        guard height > 0 else { return [] }
+-        let top = min(height, max(0, Int((Float(height) * (focus - band)).rounded(.up)) + 1))
+-        let bottom = min(height, max(0, Int((Float(height) * (focus + band)).rounded(.down)) - 1))
+-        if top >= bottom { return [0 ..< height] }
+-        return [0 ..< top, bottom ..< height].filter { !$0.isEmpty }
+-    }
+-}
+-
+-struct TiltShiftFrame {
+-    var effect: TiltShift3D
+-    var pixelsPerPoint: Float
+-}
+diff --git a/Tests/Loom3DPortableTests/TiltShiftDriverTests.swift b/Tests/Loom3DPortableTests/TiltShiftDriverTests.swift
+new file mode 100644
+--- /dev/null
++++ b/Tests/Loom3DPortableTests/TiltShiftDriverTests.swift
+@@ -0,0 +1,113 @@
++import XCTest
++import LoomCompiler
++@testable import LoomCore
++@testable import Loom3D
++
++final class TiltShiftDriverTests: XCTestCase {
++    private final class Stage {
++        let runtime: LoomRuntime
++        let driver = SceneDriver3D(trust: .app)
++
++        init() throws {
++            runtime = LoomRuntime(document: try LoomCompiler.compile("""
++                state shift = nil
++                state linear = false
++                Scene3D(camera: .ortho(size: 4, position: [0, 0, 10], target: [0, 0, 0]), background: "#101010", shadows: false, linear: linear, tiltShift: shift) {
++                    for i in range(20) key i {
++                        Mesh(.box).position([-1.9 + i * 0.2, 0, 0]).size([0.1, 3.8, 0.1]).material(.unlit("#ffffff"))
++                    }
++                }.frame(width: 100, height: 100)
++                """), trust: .app)
++            sync()
++        }
++
++        func sync(width: CGFloat = 100, height: CGFloat = 100) {
++            _ = runtime.flush()
++            var container = runtime.root.kind == .scene3D ? runtime.root : nil
++            runtime.root.forEachDescendant { if $0.kind == .scene3D { container = $0 } }
++            guard let container else { XCTFail("missing 3D scene"); return }
++            container.frame = CGRect(x: 0, y: 0, width: width, height: height)
++            driver.sync(container)
++        }
++
++        func draw() -> Bool { driver.draw(width: 100, height: 100) }
++        func setTilt(_ on: Bool) {
++            runtime.set("shift", on ? .list([.double(0.5), .double(0.2), .double(6)]) : .null)
++            sync()
++        }
++    }
++
++    func testSceneTiltShiftBlursEdgesWithoutChangingBandAlphaOrRest() throws {
++        let stage = try Stage()
++        XCTAssertTrue(stage.draw())
++        let off = stage.driver.pixels
++        XCTAssertEqual(off.count, 100 * 100 * 4)
++        guard off.count == 100 * 100 * 4 else { return }
++        XCTAssertGreaterThan(Set(off).count, 2)
++        stage.setTilt(true)
++        XCTAssertTrue(stage.draw())
++        let on = stage.driver.pixels, withBlur = stage.driver.bufferBytes
++        XCTAssertEqual(on.count, off.count)
++        guard on.count == off.count else { return }
++        XCTAssertNotEqual(on, off)
++        let band = 32 * 100 * 4..<68 * 100 * 4
++        XCTAssertEqual(on[band], off[band])
++        for i in stride(from: 3, to: on.count, by: 4) { XCTAssertEqual(on[i], off[i]) }
++        XCTAssertFalse(stage.driver.wantsClock)
++        stage.sync()
++        XCTAssertFalse(stage.draw())
++        stage.setTilt(false)
++        XCTAssertTrue(stage.draw())
++        XCTAssertEqual(stage.driver.pixels, off)
++        XCTAssertLessThan(stage.driver.bufferBytes, withBlur)
++        stage.runtime.set("linear", .bool(true))
++        stage.setTilt(true)
++        XCTAssertTrue(stage.draw())
++        XCTAssertEqual(stage.driver.pixels, off)
++        XCTAssertLessThan(stage.driver.bufferBytes, withBlur)
++        stage.runtime.set("linear", .bool(false))
++        stage.sync()
++        XCTAssertTrue(stage.draw())
++        XCTAssertEqual(stage.driver.pixels, on)
++    }
++
++    func testReleaseResizeAndInvalidTargetRecoverTheEffect() throws {
++        let stage = try Stage()
++        stage.setTilt(true)
++        XCTAssertTrue(stage.draw())
++        let on = stage.driver.pixels
++        XCTAssertEqual(on.count, 100 * 100 * 4)
++        let beforeBadPixel = stage.driver.bufferBytes
++        XCTAssertFalse(stage.driver.draw(width: 0, height: 100))
++        XCTAssertLessThan(stage.driver.bufferBytes, beforeBadPixel)
++        XCTAssertTrue(stage.draw())
++        XCTAssertEqual(stage.driver.pixels, on)
++        XCTAssertTrue(stage.driver.draw(width: 80, height: 80))
++        XCTAssertEqual(stage.driver.pixels.count, 80 * 80 * 4)
++        XCTAssertTrue(stage.draw())
++        XCTAssertEqual(stage.driver.pixels, on)
++        let beforeBadLogical = stage.driver.bufferBytes
++        stage.sync(width: 0, height: 0)
++        XCTAssertLessThan(stage.driver.bufferBytes, beforeBadLogical)
++        XCTAssertFalse(stage.draw())
++        stage.sync()
++        XCTAssertTrue(stage.draw())
++        XCTAssertEqual(stage.driver.pixels, on)
++        stage.driver.release()
++        XCTAssertLessThan(stage.driver.bufferBytes, 1000)
++        XCTAssertTrue(stage.draw())
++        XCTAssertEqual(stage.driver.pixels, on)
++    }
++
++    func testTiltShiftConfigurationAndSharedPyramidSizes() {
++        func list(_ v: Double...) -> Value { .list(v.map(Value.double)) }
++        XCTAssertNil(TiltShift3D(nil))
++        XCTAssertNil(TiltShift3D(list(0.5, 0.1, 0)))
++        XCTAssertNil(TiltShift3D(list(0.5, 0.5, 6)))
++        XCTAssertEqual(TiltShift3D(list(2, -1, 99)), TiltShift3D(focus: 1, band: 0, blur: 24))
++        let count = TiltShift3D.levelCount(sigma: 18, width: 31, height: 17)
++        XCTAssertEqual(count, 3)
++        XCTAssertEqual(TiltShift3D.levelSizes(width: 31, height: 17, count: count), [SIMD2(16, 9), SIMD2(8, 5), SIMD2(4, 3)])
++        XCTAssertEqual(TiltShift3D.levelSizes(width: 31, height: 17, count: 0), [])
++    }
++}
+diff --git a/Tests/Loom3DPortableTests/TiltShiftLifecycleTests.swift b/Tests/Loom3DPortableTests/TiltShiftLifecycleTests.swift
+new file mode 100644
+--- /dev/null
++++ b/Tests/Loom3DPortableTests/TiltShiftLifecycleTests.swift
+@@ -0,0 +1,91 @@
++import XCTest
++@testable import Loom3D
++
++final class TiltShiftLifecycleTests: XCTestCase {
++    private func image(_ w: Int, _ h: Int, salt: Int) -> [UInt8] {
++        (0..<(w * h * 4)).map { i in
++            let base = i * 37 + i / 4 * 19 + salt * 31
++            return UInt8(truncatingIfNeeded: base ^ (i / 97))
++        }
++    }
++
++    private func make(_ blur: Float, focus: Float = 0.48, band: Float = 0.12, scale: Float = 2) -> TiltShiftFrame {
++        TiltShiftFrame(effect: TiltShift3D(focus: focus, band: band, blur: blur), pixelsPerPoint: scale)
++    }
++
++    func testReusedPyramidAcrossResizeAndAnimationMatchesFresh() {
++        let raster = TiltShiftRaster3D()
++        let requests: [(Int, Int, TiltShiftFrame)] = [
++            (64, 48, make(7)), (64, 48, make(1.0, focus: 0.19)),
++            (64, 48, make(24, focus: 0.71, scale: 4)),
++            (63, 47, make(10, focus: 0.11, band: 0.01)),
++            (64, 48, make(6, focus: 0.88, band: 0.02)),
++            (33, 95, make(16, focus: 0, band: 0.11)),
++            (33, 96, make(13, focus: 1, band: 0.18)),
++            (129, 129, make(24, scale: 8)),
++            (129, 129, make(1, focus: 0.40, band: 0)),
++            (4, 4, make(24)), (64, 48, make(7)),
++        ]
++        for (i, request) in requests.enumerated() {
++            let (w, h, frame) = request
++            let source = image(w, h, salt: i)
++            var actual = source
++            var expected = source
++            let fresh = TiltShiftRaster3D()
++            XCTAssertTrue(raster.apply(frame, width: w, height: h, pixels: &actual, byteLimit: 16 << 20), "request \(i)")
++            XCTAssertTrue(fresh.apply(frame, width: w, height: h, pixels: &expected, byteLimit: 16 << 20), "request \(i)")
++            XCTAssertEqual(actual, expected, "cached levels made a difference in request \(i)")
++            XCTAssertEqual(source, image(w, h, salt: i), "caller array sharing was mutated")
++            let actualMipBytes = TiltShift3D.levelSizes(width: w, height: h, count: TiltShift3D.levelCount(sigma: frame.effect.blur * frame.pixelsPerPoint, width: w, height: h)).reduce(0) { $0 + 4 * $1.x * $1.y }
++            XCTAssertGreaterThanOrEqual(raster.bytes, actualMipBytes)
++            XCTAssertLessThanOrEqual(raster.bytes, fresh.bytes + 4096, "obsolete large levels survived a shape/ramp change")
++            for j in stride(from: 3, to: actual.count, by: 4) {
++                XCTAssertEqual(actual[j], source[j], "alpha changed")
++            }
++        }
++        raster.release()
++        XCTAssertEqual(raster.bytes, 0)
++    }
++
++    func testInvalidRequestsAndInsufficientScratchFailAtomically() {
++        let w = 64, h = 63, input = image(w, h, salt: 3), frame = make(7)
++        let raster = TiltShiftRaster3D()
++        var output = input
++        XCTAssertTrue(raster.apply(frame, width: w, height: h, pixels: &output, byteLimit: 1 << 20))
++        let retained = raster.bytes
++        XCTAssertGreaterThan(retained, 0)
++
++        output = input
++        XCTAssertFalse(raster.apply(frame, width: w, height: h, pixels: &output, byteLimit: retained))
++        XCTAssertEqual(output, input)
++        XCTAssertEqual(raster.bytes, 0)
++        XCTAssertTrue(raster.apply(frame, width: w, height: h, pixels: &output, byteLimit: 1 << 20))
++
++        var invalid: [(TiltShiftFrame, Int, Int, Int)] = [
++            (frame, -1, h, 1 << 20), (frame, Int.max, h, 1 << 20),
++            (frame, w, h + 1, 1 << 20), (frame, w, h, -1),
++            (make(7, scale: .nan), w, h, 1 << 20),
++            (make(7, scale: .infinity), w, h, 1 << 20),
++            (make(7, scale: .greatestFiniteMagnitude), w, h, 1 << 20),
++            (make(0), w, h, 1 << 20), (make(7, focus: 0.5, band: 0.5), w, h, 1 << 20),
++        ]
++        var malformed = frame
++        malformed.effect.focus = .greatestFiniteMagnitude
++        invalid.append((malformed, w, h, 1 << 20))
++        malformed = frame
++        malformed.effect.band = .infinity
++        invalid.append((malformed, w, h, 1 << 20))
++        malformed = frame
++        malformed.effect.blur = .nan
++        invalid.append((malformed, w, h, 1 << 20))
++        for (i, request) in invalid.enumerated() {
++            output = input
++            XCTAssertTrue(raster.apply(frame, width: w, height: h, pixels: &output, byteLimit: 1 << 20))
++            output = input
++            let (bad, width, height, budget) = request
++            XCTAssertFalse(raster.apply(bad, width: width, height: height, pixels: &output, byteLimit: budget), "request \(i)")
++            XCTAssertEqual(output, input, "invalid request \(i) partially wrote pixels")
++            XCTAssertEqual(raster.bytes, 0, "invalid request \(i) left retired levels")
++        }
++    }
++}
+diff --git a/Tests/Loom3DPortableTests/TiltShiftParallelTests.swift b/Tests/Loom3DPortableTests/TiltShiftParallelTests.swift
+new file mode 100644
+--- /dev/null
++++ b/Tests/Loom3DPortableTests/TiltShiftParallelTests.swift
+@@ -0,0 +1,34 @@
++import Foundation
++import XCTest
++@testable import Loom3D
++
++final class TiltShiftParallelTests: XCTestCase {
++    func testParallelMatchesConstrainedSerialWithPartialBandsAndOddExtents() throws {
++        guard ProcessInfo.processInfo.activeProcessorCount >= 2 else { throw XCTSkip("need two active CPU workers") }
++        let cases: [(Int, Int, Float, Float, Float, Float, Int)] = [
++            (512, 512, 0.48, 0.13, 6, 2, 540 * 1024),
++            (513, 513, 0.21, 0.08, 6, 2, 540 * 1024),
++            (1024, 768, 0.81, 0.07, 6, 2, 1536 * 1024),
++            (257, 1025, 0.45, 0, 24, 8, 540 * 1024),
++        ]
++        for (w, h, focus, band, blur, scale, budget) in cases {
++            let shape = TiltShiftFrame(effect: TiltShift3D(focus: focus, band: band, blur: blur), pixelsPerPoint: scale)
++            var source = [UInt8](repeating: 0, count: w * h * 4)
++            for i in source.indices {
++                let a = i * 19 + i / 4 * 31 + i / (w * 4) * 47
++                source[i] = UInt8(truncatingIfNeeded: a ^ (i / 133))
++            }
++            var parallel = source, serial = source
++            let a = TiltShiftRaster3D(), b = TiltShiftRaster3D()
++            XCTAssertTrue(a.apply(shape, width: w, height: h, pixels: &parallel, byteLimit: 16 << 20), "ample parallel budget, \(w)x\(h)")
++            XCTAssertTrue(b.apply(shape, width: w, height: h, pixels: &serial, byteLimit: budget), "constrained serial budget, \(w)x\(h)")
++            XCTAssertNotEqual(parallel, source)
++            XCTAssertEqual(parallel, serial, "tiny tail or partially skipped band changed in parallel \(w)x\(h)")
++            XCTAssertLessThanOrEqual(abs(a.bytes - b.bytes), 4096, "lane scratch should not be retained across frames")
++            for i in stride(from: 3, to: parallel.count, by: 4) {
++                XCTAssertEqual(parallel[i], source[i], "parallel path altered destination alpha")
++            }
++            print("Complete image comparison \(w)x\(h), \(parallel.count) bytes, constrained budget \(budget), retained mip bytes \(a.bytes), levels \(TiltShift3D.levelCount(sigma: blur * scale, width: w, height: h))")
++        }
++    }
++}
+diff --git a/Tests/Loom3DPortableTests/TiltShiftRasterTests.swift b/Tests/Loom3DPortableTests/TiltShiftRasterTests.swift
+new file mode 100644
+--- /dev/null
++++ b/Tests/Loom3DPortableTests/TiltShiftRasterTests.swift
+@@ -0,0 +1,325 @@
++import XCTest
++@testable import Loom3D
++
++private enum TiltMetalReference {
++    private struct Image {
++        let width: Int
++        let height: Int
++        var pixels: [UInt8]
++
++        func linearSample(_ u: Double, _ v: Double, _ channel: Int) -> Double {
++            let x = u * Double(width) - 0.5
++            let y = v * Double(height) - 0.5
++            let ix = Int(x.rounded(.down)), iy = Int(y.rounded(.down))
++            let fx = x - Double(ix), fy = y - Double(iy)
++            func texel(_ a: Int, _ b: Int) -> Double {
++                let a = min(max(a, 0), width - 1), b = min(max(b, 0), height - 1)
++                return Double(pixels[(b * width + a) * 4 + channel])
++            }
++            return texel(ix, iy) * (1 - fx) * (1 - fy)
++                 + texel(ix + 1, iy) * fx * (1 - fy)
++                 + texel(ix, iy + 1) * (1 - fx) * fy
++                 + texel(ix + 1, iy + 1) * fx * fy
++        }
++
++        func convolution(x: Int, y: Int, outputWidth: Int, outputHeight: Int,
++                         channel: Int, weights: [Double], step: Double) -> Double {
++            let u = (Double(x) + 0.5) / Double(outputWidth)
++            let v = (Double(y) + 0.5) / Double(outputHeight)
++            var value = 0.0
++            for j in 0..<3 {
++                for i in 0..<3 {
++                    value += linearSample(u + Double(i - 1) * step / Double(width),
++                                          v + Double(j - 1) * step / Double(height), channel)
++                             * weights[i] * weights[j]
++                }
++            }
++            return value
++        }
++    }
++
++    private static let sigmaLevels = [0.0, 2.0, 4.47, 9.17, 18.44, 36.93, 73.9]
++
++    private static func byte(_ value: Double) -> UInt8 {
++        UInt8(min(255, max(0, value.rounded(.toNearestOrEven))))
++    }
++
++    private static func level(y: Double, focus: Double, band: Double, maxSigma: Double,
++                              count: Int) -> Double {
++        let distance: Double
++        if y < focus {
++            distance = (focus - band - y) / max(focus - band, 0.0001)
++        } else {
++            distance = (y - focus - band) / max(1 - focus - band, 0.0001)
++        }
++        let x = min(1, max(0, distance))
++        let sigma = maxSigma * x * x * (3 - 2 * x)
++        var result = 0.0
++        for k in 0..<6 where sigma > sigmaLevels[k] {
++            let lo = sigmaLevels[k] * sigmaLevels[k]
++            let hi = sigmaLevels[k + 1] * sigmaLevels[k + 1]
++            result = Double(k) + min(1, (sigma * sigma - lo) / (hi - lo))
++        }
++        return min(Double(count), result)
++    }
++
++    private static func dither(x: Int, y: Int) -> Double {
++        func fract(_ x: Float) -> Float { x - x.rounded(.down) }
++        let a = (Float(x) + 0.5) * 0.06711056 + (Float(y) + 0.5) * 0.00583715
++        return Double(fract(52.9829189 * fract(a)) - 0.5)
++    }
++
++    static func render(_ original: [UInt8], width: Int, height: Int,
++                       focus: Double, band: Double, blur: Double, scale: Double) -> [UInt8] {
++        let maxSigma = blur * scale
++        guard maxSigma > 0 else { return original }
++        var pyramid = [Image(width: width, height: height, pixels: original)]
++        while pyramid.count <= 6, let source = pyramid.last,
++              source.width >= 4, source.height >= 4 {
++            let w = (source.width + 1) / 2, h = (source.height + 1) / 2
++            var destination = Image(width: w, height: h, pixels: [UInt8](repeating: 0, count: w * h * 4))
++            for row in 0..<h {
++                for col in 0..<w {
++                    for channel in 0..<4 {
++                        destination.pixels[(row * w + col) * 4 + channel] = byte(source.convolution(
++                            x: col, y: row, outputWidth: w, outputHeight: h, channel: channel,
++                            weights: [6.0 / 32.0, 20.0 / 32.0, 6.0 / 32.0], step: 5.0 / 3.0))
++                    }
++                }
++            }
++            pyramid.append(destination)
++            if sigmaLevels[pyramid.count - 1] >= maxSigma { break }
++        }
++        let count = pyramid.count - 1
++        guard count > 0 else { return original }
++        for k in stride(from: count - 1, through: 0, by: -1) {
++            let coarse = pyramid[k + 1]
++            var destination = pyramid[k]
++            for row in 0..<destination.height {
++                let weight = min(1, max(0, level(y: (Double(row) + 0.5) / Double(destination.height),
++                    focus: focus, band: band, maxSigma: maxSigma, count: count) - Double(k)))
++                guard weight > 0 else { continue }
++                for col in 0..<destination.width {
++                    let noise = k == 0 ? dither(x: col, y: row) : 0
++                    let offset = (row * destination.width + col) * 4
++                    for channel in 0..<3 {
++                        let source = coarse.convolution(x: col, y: row, outputWidth: destination.width,
++                            outputHeight: destination.height, channel: channel,
++                            weights: [0.25, 0.5, 0.25], step: 1) + noise
++                        destination.pixels[offset + channel] = byte(source * weight + Double(destination.pixels[offset + channel]) * (1 - weight))
++                    }
++                }
++            }
++            pyramid[k] = destination
++        }
++        return pyramid[0].pixels
++    }
++}
++
++final class TiltShiftRasterTests: XCTestCase {
++    private func patterned(_ width: Int, _ height: Int) -> [UInt8] {
++        var pixels: [UInt8] = []
++        for y in 0..<height {
++            for x in 0..<width {
++                pixels += [UInt8((x * 53 + y * 31 + 19) % 256),
++                           UInt8(((x + y) % 2 == 0) ? 7 : 249),
++                           UInt8((x * x + y * 17 + 231) % 256),
++                           [UInt8(0), 1, 37, 127, 254, 255][(x * 3 + y) % 6]]
++            }
++        }
++        return pixels
++    }
++
++    private func frame(_ focus: Float, _ band: Float, _ blur: Float, _ scale: Float = 1) -> TiltShiftFrame {
++        TiltShiftFrame(effect: TiltShift3D(focus: focus, band: band, blur: blur), pixelsPerPoint: scale)
++    }
++
++    private func compare(_ input: [UInt8], width: Int, height: Int, frame: TiltShiftFrame,
++                         file: StaticString = #filePath, line: UInt = #line) {
++        let expected = TiltMetalReference.render(input, width: width, height: height,
++            focus: Double(frame.effect.focus), band: Double(frame.effect.band),
++            blur: Double(frame.effect.blur), scale: Double(frame.pixelsPerPoint))
++        let raster = TiltShiftRaster3D()
++        var output = input
++        XCTAssertTrue(raster.apply(frame, width: width, height: height, pixels: &output, byteLimit: 16 * 1024 * 1024), file: file, line: line)
++        XCTAssertEqual(output.count, input.count, file: file, line: line)
++        guard output.count == input.count else { return }
++        XCTAssertNotEqual(output, input, "a nonzero effect must render", file: file, line: line)
++        let sharpRows = (0..<height).filter {
++            let y = (Double($0) + 0.5) / Double(height)
++            return abs(y - Double(frame.effect.focus)) <= Double(frame.effect.band)
++        }
++        for y in sharpRows {
++            let pixels = (y * width * 4)..<((y + 1) * width * 4)
++            XCTAssertEqual(output[pixels], input[pixels], "focus band changed at row \(y)", file: file, line: line)
++        }
++        var worst = 0
++        var mismatched = 0
++        for i in output.indices {
++            if i % 4 == 3 {
++                if output[i] != input[i] { mismatched += 1 }
++            } else {
++                worst = max(worst, abs(Int(output[i]) - Int(expected[i])))
++            }
++        }
++        XCTAssertEqual(mismatched, 0, "destination alpha must be byte-exact", file: file, line: line)
++        XCTAssertLessThanOrEqual(worst, 1, "RGB exceeds one render-target LSB from the direct shader model", file: file, line: line)
++    }
++
++    func testDirectShaderOracleOddEvenOneAndMultipleLevels() {
++        for (w, h, settings) in [(16, 12, frame(0.5, 0.12, 1.1)),
++                                  (5, 7, frame(0.37, 0.09, 8.5, 1.75)),
++                                  (23, 12, frame(0.24, 0.11, 6, 2)),
++                                  (11, 15, frame(0.77, 0, 24)),
++                                  (9, 5, frame(1, 0, 3)),
++                                  (129, 129, frame(0.63, 0.13, 24, 4))] {
++            compare(patterned(w, h), width: w, height: h, frame: settings)
++        }
++    }
++
++    func testClampToEdgeAndAsymmetricFocus() {
++        let w = 17, h = 15
++        var pixels = [UInt8](repeating: 0, count: w * h * 4)
++        for i in stride(from: 3, to: pixels.count, by: 4) { pixels[i] = UInt8((i + 67) % 256) }
++        pixels[0...3] = [255, 17, 71, 0]
++        let right = (w - 1) * 4
++        pixels[right...right + 3] = [18, 242, 7, 255]
++        let bottom = ((h - 1) * w) * 4
++        pixels[bottom...bottom + 3] = [114, 39, 239, 30]
++        compare(pixels, width: w, height: h, frame: frame(0, 0.03, 7, 2))
++        compare(pixels, width: w, height: h, frame: frame(1, 0.03, 7, 2))
++    }
++
++    func testFourByFourCornerImpulseHasExactUNORMGolden() {
++        var pixels = [UInt8](repeating: 0, count: 4 * 4 * 4)
++        pixels[0] = 255
++        pixels[3] = 255
++        let input = pixels
++        let raster = TiltShiftRaster3D()
++        XCTAssertTrue(raster.apply(frame(0.5, 0, 24), width: 4, height: 4, pixels: &pixels, byteLimit: 1 << 20))
++        let red: [UInt8] = [44, 34, 21, 13, 34, 27, 17, 10, 22, 17, 11, 6, 13, 10, 7, 3]
++        for (i, expected) in red.enumerated() {
++            XCTAssertEqual(pixels[i * 4], expected, "red at texel \(i)")
++            XCTAssertEqual(pixels[i * 4 + 1], 0)
++            XCTAssertEqual(pixels[i * 4 + 2], 0)
++            XCTAssertEqual(pixels[i * 4 + 3], input[i * 4 + 3])
++        }
++    }
++
++    func testConstantColorAndVaryingAlphaStayExactlyUnchanged() {
++        let w = 19, h = 17
++        let pixels = (0..<(w * h)).flatMap { i -> [UInt8] in [236, 61, 7, UInt8(i % 256)] }
++        let raster = TiltShiftRaster3D()
++        var output = pixels
++        XCTAssertTrue(raster.apply(frame(0.42, 0.03, 12, 2), width: w, height: h, pixels: &output, byteLimit: 1 << 20))
++        XCTAssertEqual(output, pixels, "normalized kernels and ±half-byte dither preserve a constant UNORM color; alpha never blends")
++    }
++
++    func testInvalidMutatedFrameReleasesAndLeavesInputUntouched() {
++        let raster = TiltShiftRaster3D(), w = 17, h = 15, input = patterned(w, h)
++        let enabled = frame(0.5, 0.1, 6)
++        let invalid: [(inout TiltShiftFrame) -> Void] = [
++            { $0.effect.focus = .greatestFiniteMagnitude },
++            { $0.effect.focus = .nan },
++            { $0.effect.focus = -0.01 },
++            { $0.effect.band = 0.51 },
++            { $0.effect.band = -.infinity },
++            { $0.effect.blur = 25 },
++            { $0.effect.blur = .nan },
++            { $0.pixelsPerPoint = .greatestFiniteMagnitude },
++            { $0.pixelsPerPoint = .infinity }
++        ]
++        for mutate in invalid {
++            var pixels = input
++            XCTAssertTrue(raster.apply(enabled, width: w, height: h, pixels: &pixels, byteLimit: 1 << 20))
++            XCTAssertGreaterThan(raster.bytes, 0)
++            pixels = input
++            var change = enabled
++            mutate(&change)
++            XCTAssertFalse(raster.apply(change, width: w, height: h, pixels: &pixels, byteLimit: 1 << 20))
++            XCTAssertEqual(pixels, input)
++            XCTAssertEqual(raster.bytes, 0)
++        }
++        var pixels = input
++        XCTAssertFalse(raster.apply(enabled, width: Int.max, height: h, pixels: &pixels, byteLimit: 1 << 20))
++        XCTAssertEqual(pixels, input)
++        XCTAssertFalse(raster.apply(enabled, width: w + 1, height: h, pixels: &pixels, byteLimit: 1 << 20))
++        XCTAssertEqual(pixels, input)
++        XCTAssertEqual(raster.bytes, 0)
++    }
++
++    func testPersistentPyramidChangingLevelCountNeverUsesStalePixels() {
++        let raster = TiltShiftRaster3D(), w = 65, h = 49, input = patterned(w, h)
++        let light = frame(0.52, 0.12, 1.5), medium = frame(0.52, 0.12, 8), heavy = frame(0.52, 0.12, 24, 2)
++        func draw(_ frame: TiltShiftFrame, pixels input: [UInt8]) -> [UInt8] {
++            var output = input
++            XCTAssertTrue(raster.apply(frame, width: w, height: h, pixels: &output, byteLimit: 1 << 20))
++            return output
++        }
++        let a = draw(light, pixels: input), smallBytes = raster.bytes
++        let b = draw(medium, pixels: input), mediumBytes = raster.bytes
++        let c = draw(heavy, pixels: input), largeBytes = raster.bytes
++        XCTAssertGreaterThan(smallBytes, 0)
++        XCTAssertGreaterThan(mediumBytes, smallBytes)
++        XCTAssertGreaterThan(largeBytes, mediumBytes)
++        XCTAssertNotEqual(a, b)
++        XCTAssertNotEqual(b, c)
++        XCTAssertEqual(draw(light, pixels: input), a)
++        XCTAssertLessThanOrEqual(abs(raster.bytes - smallBytes), 4096)
++        XCTAssertEqual(draw(heavy, pixels: input), c)
++        XCTAssertLessThanOrEqual(abs(raster.bytes - largeBytes), 4096)
++        XCTAssertEqual(draw(medium, pixels: input), b)
++        XCTAssertLessThanOrEqual(abs(raster.bytes - mediumBytes), 4096)
++        let other = input.map { $0 ^ 0xA5 }
++        let expected = TiltMetalReference.render(other, width: w, height: h,
++            focus: Double(medium.effect.focus), band: Double(medium.effect.band),
++            blur: Double(medium.effect.blur), scale: Double(medium.pixelsPerPoint))
++        let output = draw(medium, pixels: other)
++        for i in stride(from: 3, to: output.count, by: 4) { XCTAssertEqual(output[i], other[i]) }
++        XCTAssertLessThanOrEqual(zip(output, expected).map { abs(Int($0) - Int($1)) }.max() ?? 0, 1)
++        XCTAssertEqual(draw(medium, pixels: input), b)
++        var denied = input
++        XCTAssertFalse(raster.apply(medium, width: w, height: h, pixels: &denied, byteLimit: mediumBytes), "retained pixels alone don't cover temporary row/tap scratch")
++        XCTAssertEqual(denied, input)
++        XCTAssertEqual(raster.bytes, 0)
++        XCTAssertEqual(draw(heavy, pixels: input), c)
++        XCTAssertLessThanOrEqual(abs(raster.bytes - largeBytes), 4096)
++        raster.release()
++        XCTAssertEqual(raster.bytes, 0)
++    }
++
++    func testNoEffectTinyTargetsAndBudgetDoNotModifyInput() {
++        let raster = TiltShiftRaster3D(), w = 31, h = 21, input = patterned(w, h)
++        var output = input
++        let enabled = frame(0.5, 0.2, 12)
++        XCTAssertTrue(raster.apply(enabled, width: w, height: h, pixels: &output, byteLimit: 1 << 20))
++        let expectedMipBytes = (16 * 11 + 8 * 6 + 4 * 3) * 4
++        XCTAssertGreaterThanOrEqual(raster.bytes, expectedMipBytes, "ceil-halving retains the three actual levels")
++        XCTAssertLessThan(raster.bytes, 2 * expectedMipBytes, "retained pixels are bounded by the mip pyramid")
++        output = input
++        XCTAssertFalse(raster.apply(frame(0.5, 0.2, 0), width: w, height: h, pixels: &output, byteLimit: 1 << 20))
++        XCTAssertEqual(output, input)
++        XCTAssertEqual(raster.bytes, 0, "disabled effect must release retained mips")
++        XCTAssertFalse(raster.apply(frame(0.5, 0.5, 12), width: w, height: h, pixels: &output, byteLimit: 1 << 20))
++        XCTAssertEqual(output, input, "a band covering the entire image is off")
++        XCTAssertEqual(raster.bytes, 0)
++        XCTAssertFalse(raster.apply(frame(0.5, 0.2, 12, 0), width: w, height: h, pixels: &output, byteLimit: 1 << 20))
++        XCTAssertEqual(output, input)
++        XCTAssertEqual(raster.bytes, 0)
++        output = patterned(3, 21)
++        let tiny = output
++        XCTAssertFalse(raster.apply(enabled, width: 3, height: 21, pixels: &output, byteLimit: 1 << 20))
++        XCTAssertEqual(output, tiny)
++        XCTAssertEqual(raster.bytes, 0)
++        output = input
++        XCTAssertTrue(raster.apply(enabled, width: w, height: h, pixels: &output, byteLimit: 1 << 20))
++        output = input
++        XCTAssertFalse(raster.apply(enabled, width: w, height: h, pixels: &output, byteLimit: 0))
++        XCTAssertEqual(output, input, "allocation denied must be atomic, not partial blur")
++        XCTAssertEqual(raster.bytes, 0)
++        _ = raster.apply(enabled, width: w, height: h, pixels: &output, byteLimit: 1 << 20)
++        XCTAssertGreaterThan(raster.bytes, 0)
++        raster.release()
++        XCTAssertEqual(raster.bytes, 0)
++    }
++}
+diff --git a/Tests/Loom3DTests/TiltShiftMetalParityTests.swift b/Tests/Loom3DTests/TiltShiftMetalParityTests.swift
+new file mode 100644
+--- /dev/null
++++ b/Tests/Loom3DTests/TiltShiftMetalParityTests.swift
+@@ -0,0 +1,77 @@
++import Metal
++import XCTest
++@testable import Loom3D
++
++final class TiltShiftMetalParityTests: XCTestCase {
++    func testPortableMatchesMetalOnRawTextures() throws {
++        guard let device = MTLCreateSystemDefaultDevice() else { throw XCTSkip("Metal unavailable: CPU/Metal pixel parity not verified") }
++        let queue = try XCTUnwrap(device.makeCommandQueue())
++        let samplerDesc = MTLSamplerDescriptor()
++        samplerDesc.minFilter = .linear
++        samplerDesc.magFilter = .linear
++        samplerDesc.sAddressMode = .clampToEdge
++        samplerDesc.tAddressMode = .clampToEdge
++        let sampler = try XCTUnwrap(device.makeSamplerState(descriptor: samplerDesc))
++        _ = try XCTUnwrap(TiltShiftPipelines.shared(device, wait: true), "existing Metal shader must compile")
++        let cases: [(Int, Int, Float, Float, Float, Float)] = [
++            (4, 4, 0.5, 0, 24, 1), (31, 23, 0.39, 0.11, 6, 1),
++            (64, 48, 0.65, 0.18, 12, 2), (97, 129, 0.5, 0.15, 24, 8),
++        ]
++        for (width, height, focus, band, blur, scale) in cases {
++            let shape = TiltShiftFrame(effect: TiltShift3D(focus: focus, band: band, blur: blur), pixelsPerPoint: scale)
++            var rgba = [UInt8]()
++            for y in 0..<height {
++                for x in 0..<width {
++                    let a = (x * 19 + y * 31 + 97) % 256
++                    rgba += [UInt8((x * 41 + y * 13) % (a + 1)), UInt8((x * 23 + y * 7) % (a + 1)),
++                             UInt8((x * 17 + y * 29) % (a + 1)), UInt8(a)]
++                }
++            }
++            var cpu = rgba
++            let portable = TiltShiftRaster3D()
++            XCTAssertTrue(portable.apply(shape, width: width, height: height, pixels: &cpu, byteLimit: 16 << 20))
++            XCTAssertNotEqual(cpu, rgba)
++            let descriptor = MTLTextureDescriptor.texture2DDescriptor(pixelFormat: .bgra8Unorm, width: width, height: height, mipmapped: false)
++            descriptor.storageMode = .shared
++            descriptor.usage = [.renderTarget, .shaderRead]
++            let texture = try XCTUnwrap(device.makeTexture(descriptor: descriptor))
++            var bgra = rgba
++            for i in stride(from: 0, to: bgra.count, by: 4) { bgra.swapAt(i, i + 2) }
++            let area = MTLRegionMake2D(0, 0, width, height)
++            texture.replace(region: area, mipmapLevel: 0, withBytes: bgra, bytesPerRow: width * 4)
++            let command = try XCTUnwrap(queue.makeCommandBuffer())
++            let native = TiltShiftPass()
++            XCTAssertGreaterThan(native.encode(command, target: texture, frame: shape, device: device, sampler: sampler, wait: true), 0)
++            XCTAssertEqual(native.levels.count, TiltShift3D.levelCount(sigma: blur * scale, width: width, height: height))
++            command.commit()
++            command.waitUntilCompleted()
++            XCTAssertEqual(command.status, .completed)
++            XCTAssertNil(command.error)
++            texture.getBytes(&bgra, bytesPerRow: width * 4, from: area, mipmapLevel: 0)
++            for i in stride(from: 0, to: bgra.count, by: 4) { bgra.swapAt(i, i + 2) }
++            XCTAssertNotEqual(bgra, rgba)
++            var total = 0, worst = 0
++            for y in 0..<height {
++                let sharp = shape.effect.ramp(atY: (Float(y) + 0.5) / Float(height)) == 0
++                for x in 0..<width {
++                    let at = (y * width + x) * 4
++                    XCTAssertEqual(cpu[at + 3], rgba[at + 3], "CPU altered destination alpha")
++                    XCTAssertEqual(bgra[at + 3], rgba[at + 3], "Metal altered destination alpha")
++                    for c in 0..<3 {
++                        if sharp {
++                            XCTAssertEqual(cpu[at + c], rgba[at + c])
++                            XCTAssertEqual(bgra[at + c], rgba[at + c])
++                        }
++                        let error = abs(Int(cpu[at + c]) - Int(bgra[at + c]))
++                        total += error
++                        worst = max(worst, error)
++                    }
++                }
++            }
++            let mean = Double(total) / Double(width * height * 3)
++            print("TiltShift CPU/Metal on \(device.name) \(width)×\(height), max \(worst), mean \(mean) byte levels")
++            XCTAssertLessThanOrEqual(worst, 4)
++            XCTAssertLessThanOrEqual(mean, 1)
++        }
++    }
++}
+diff --git a/docs/loom3d.md b/docs/loom3d.md
+--- a/docs/loom3d.md
++++ b/docs/loom3d.md
+@@ -127,8 +127,9 @@
+ - Drawn: `Mesh`, `Voxels`, `Model` and `Terrain` with the `lambert`, `unlit` and `pbr` materials, all lights, fog and the three cameras. `on tick`, `on key`, `on tap3d` and `on hover3d` run.
+ - The first directional light, or the default sun, casts shadows. The 1024² map uses the same camera fit, normal offset, edge fade and four filtered comparisons as Metal. `shadows`, `shadowStrength`, `shadowAmbient`, the light's `shadow`, `.castShadow` and `.receiveShadow` apply. Linear scenes skip the map.
+ - The map takes 4 MiB. Visible geometry gets the triangle budget first, then casters up to two units outside the view. If the depth pass exceeds 16 map areas of work (rows plus samples), the frame falls back to unshadowed lighting.
+-- The renderer skips contact and cloud shadows, `.ascii` looks, glyph materials, grass, particles, emitters, tilt-shift and `Panel3D`. 3D physics and `g3d` functions do not run.
++- The renderer skips contact and cloud shadows, `.ascii` looks, glyph materials, grass, particles, emitters and `Panel3D`. 3D physics and `g3d` functions do not run.
+ - Shader materials draw as `lambert`. Linear colour and `.gloss` fall back to ordinary `pbr` lighting. `mist`, `vignette` and `idleFps` are ignored.
++- `tiltShift` uses the same focus band and byte-colour blur pyramid as Metal for non-linear scenes. It leaves the sharp rows and alpha unchanged, runs only when the scene draws, and frees its levels when disabled or hidden. If the scene's remaining memory budget cannot fit the pyramid and bounded row buffers, the frame is left unblurred.
+ - A picture is at most 2048 px on its longest side.
+ 
+ ## Demos and tests
