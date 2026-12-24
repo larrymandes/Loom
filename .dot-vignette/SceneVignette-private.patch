@@ -1,0 +1,482 @@
+diff --git a/Devkit/desktop/README.md b/Devkit/desktop/README.md
+index 1dad1fa..60b7873 100644
+--- a/Devkit/desktop/README.md
++++ b/Devkit/desktop/README.md
+@@ -83,7 +83,7 @@ A rounded `clip()` cuts everything in the view. Boxes and pictures get the corne
+ 
+ ## 3D scenes
+ 
+-`Scene3D` is drawn on the CPU on Linux and Windows, with four samples per pixel and the camera, light and fog formulas of the Metal renderer. `Mesh`, `Voxels`, `Model` and `Terrain` cast and receive [directional shadows](../../docs/loom3d.md). The renderer skips `.ascii`, glyph materials, grass, `Particles3D`, linear lighting of meshes, tilt-shift and `Panel3D`. Shader materials draw as `lambert`, `mist`, `vignette`, `cloudShadows` and `idleFps` are ignored, and a picture is at most 2048 px on its longest side. A `Model` needs a payload that the host registered with `ModelLibrary`. A scene at rest asks for no frames, a removed or hidden one gives back its buffers, and a scene that takes long to draw runs at 30, 20, 10 or fewer frames a second. The host reports no key releases, so `on key(code, down)` only runs with `down` true.
++`Scene3D` is drawn on the CPU on Linux and Windows, with four samples per pixel and the camera, light and fog formulas of the Metal renderer. `Mesh`, `Voxels`, `Model` and `Terrain` cast and receive [directional shadows](../../docs/loom3d.md). The renderer skips `.ascii`, glyph materials, grass, `Particles3D`, linear lighting of meshes, tilt-shift and `Panel3D`. Shader materials draw as `lambert`, `mist`, `cloudShadows` and `idleFps` are ignored, and a picture is at most 2048 px on its longest side. Ordinary non-linear scenes support `vignette`: a corner-darkening multiply that preserves alpha and does not request frames at rest. A `Model` needs a payload that the host registered with `ModelLibrary`. A scene at rest asks for no frames, a removed or hidden one gives back its buffers, and a scene that takes long to draw runs at 30, 20, 10 or fewer frames a second. The host reports no key releases, so `on key(code, down)` only runs with `down` true.
+ 
+ For `Emitter3D` in an app document, supply the sprite image through the host or map its name to a local PNG in the `--media` file. A paused scene redraws when the host supplies a new image. Reusing the same image leaves the scene idle. [Image and draw limits](../../docs/loom3d.md) apply per scene.
+ 
+diff --git a/Sources/Loom3D/Portable/SceneDriver3D.swift b/Sources/Loom3D/Portable/SceneDriver3D.swift
+index 683668f..438249d 100644
+--- a/Sources/Loom3D/Portable/SceneDriver3D.swift
++++ b/Sources/Loom3D/Portable/SceneDriver3D.swift
+@@ -149,6 +149,10 @@ public final class SceneDriver3D {
+         view.triangles = scene.limits.triangles
+         view.shadows = SceneShadows3D(fields)
+         view.linear = fields?["linear"]?.isTruthy ?? false
++        let ascii: Bool
++        if case let .record(r)? = fields?["ascii"] { ascii = r["enabled"]?.isTruthy ?? true }
++        else { ascii = fields?["ascii"]?.isTruthy ?? false }
++        view.vignette = SceneVignette3D.intensity(Scene3DModel.float(fields?["vignette"], 0), linear: view.linear, ascii: ascii)
+         scene.wind = Scene3DModel.wind(fields?["fields"] ?? .null)
+         gravity = Scene3DModel.vec(fields?["gravity"], F3(0, -9.81, 0))
+         budget.configure(fields, trust: scene.trust)
+diff --git a/Sources/Loom3D/Portable/SceneRaster3D.swift b/Sources/Loom3D/Portable/SceneRaster3D.swift
+index 9bd832b..8fd6de3 100644
+--- a/Sources/Loom3D/Portable/SceneRaster3D.swift
++++ b/Sources/Loom3D/Portable/SceneRaster3D.swift
+@@ -14,6 +14,7 @@ struct SceneView3D {
+     var fog: (near: Float, far: Float)?
+     var fogColor = F3(0, 0, 0)
+     var background: UInt32 = 0
++    var vignette: Float = 0
+     var triangles = Int.max
+ }
+ 
+@@ -48,6 +49,7 @@ final class SceneRaster3D {
+         frame.add(scene, view, materials)
+         if !sprites.isEmpty { frame.addEmitters(scene, view, sprites) }
+         finish()
++        if view.vignette > 0 { SceneVignette3D.apply(view.vignette, width: width, height: height, pixels: &pixels) }
+         return true
+     }
+ 
+diff --git a/Sources/Loom3D/Portable/SceneVignette3D.swift b/Sources/Loom3D/Portable/SceneVignette3D.swift
+new file mode 100644
+index 0000000..045ad13
+--- /dev/null
++++ b/Sources/Loom3D/Portable/SceneVignette3D.swift
+@@ -0,0 +1,50 @@
++enum SceneVignette3D {
++    private static let fractionBits = 24
++    private static let gainScale: UInt32 = 1 << fractionBits
++    private static let half = gainScale >> 1
++
++    static func intensity(_ value: Float, linear: Bool = false, ascii: Bool = false) -> Float {
++        guard value.isFinite, !linear, !ascii else { return 0 }
++        return max(0, min(1, value))
++    }
++    static func factor(distanceSquared: Float, intensity: Float) -> Float {
++        guard distanceSquared > 0.09 else { return 1 }
++        let t = max(0, min(1, (distanceSquared.squareRoot() - 0.3) / (0.79 - 0.3)))
++        return 1 - intensity * t * t * (3 - 2 * t)
++    }
++    @inline(__always)
++    private static func multiply(_ gain: UInt32, _ index: Int, _ pixels: inout [UInt8]) {
++        for c in index..<index + 3 {
++            let product = UInt32(pixels[c]) * gain
++            let bias = half - 1 + ((product >> fractionBits) & 1)
++            pixels[c] = UInt8((product + bias) >> fractionBits)
++        }
++    }
++    @discardableResult
++    static func apply(_ value: Float, width: Int, height: Int, pixels: inout [UInt8]) -> Bool {
++        let sides = 1...16_384
++        let strength = intensity(value)
++        guard strength > 0, sides.contains(width), sides.contains(height),
++              pixels.count == width * height * 4 else { return false }
++        let w = Float(width), h = Float(height)
++        for y in 0..<(height + 1) / 2 {
++            let otherY = height - 1 - y
++            let v = ((Float(y) + 0.5) / h - 0.5) * 1.12
++            let row = y * width * 4, otherRow = otherY * width * 4
++            for x in 0..<(width + 1) / 2 {
++                let otherX = width - 1 - x
++                let u = (Float(x) + 0.5) / w - 0.5
++                let k = factor(distanceSquared: u * u + v * v, intensity: strength)
++                if k == 1 { continue }
++                let gain = UInt32((k * Float(gainScale)).rounded(.toNearestOrEven))
++                multiply(gain, row + x * 4, &pixels)
++                if x != otherX { multiply(gain, row + otherX * 4, &pixels) }
++                if y != otherY {
++                    multiply(gain, otherRow + x * 4, &pixels)
++                    if x != otherX { multiply(gain, otherRow + otherX * 4, &pixels) }
++                }
++            }
++        }
++        return true
++    }
++}
+diff --git a/Sources/Loom3D/ScenePlugin.swift b/Sources/Loom3D/ScenePlugin.swift
+index bcfa617..6a67fc2 100644
+--- a/Sources/Loom3D/ScenePlugin.swift
++++ b/Sources/Loom3D/ScenePlugin.swift
+@@ -477,7 +477,7 @@ public final class LoomScenePlugin: LoomViewPlugin {
+             c.ascii = Ascii3DConfig(r["ascii"])
+             c.linear = r["linear"]?.isTruthy ?? false
+             c.ticks = r["ticks"]?.isTruthy ?? true
+-            c.vignette = Scene3DModel.float(r["vignette"], 0).clamped(0...1)
++            c.vignette = SceneVignette3D.intensity(Scene3DModel.float(r["vignette"], 0))
+             c.tiltShift = TiltShift3D(r["tiltShift"])
+             c.contactShadows = r["contactShadows"]?.isTruthy ?? true
+             c.hoverPaused = r["hoverPaused"]?.isTruthy ?? false
+diff --git a/Tests/Loom3DPortableTests/SceneVignetteDriverTests.swift b/Tests/Loom3DPortableTests/SceneVignetteDriverTests.swift
+new file mode 100644
+index 0000000..7dfc89a
+--- /dev/null
++++ b/Tests/Loom3DPortableTests/SceneVignetteDriverTests.swift
+@@ -0,0 +1,208 @@
++@testable import Loom3D
++import LoomCompiler
++@testable import LoomCore
++import Foundation
++import XCTest
++
++final class SceneVignetteDriverTests: XCTestCase {
++    private final class Stage {
++        let runtime: LoomRuntime
++        let driver = SceneDriver3D(trust: .app)
++
++        init(asciiAsArgument: Bool = false) throws {
++            let asciiArgument = asciiAsArgument ? ", ascii: asciiMode" : ""
++            let asciiModifier = asciiAsArgument ? "" : ".ascii(asciiMode)"
++            runtime = LoomRuntime(document: try LoomCompiler.compile("""
++            state shade = 0.0
++            state linearMode = false
++            state asciiMode = false
++            Scene3D(camera: .ortho(size: 4, position: [0, 0, 10], target: [0, 0, 0]), background: "#ffffff", shadows: false, vignette: shade, linear: linearMode\(asciiArgument)) {
++                Mesh(.box).material(.unlit("#e5484d"))
++            }.frame(width: 100, height: 100)\(asciiModifier)
++            """), trust: .app)
++            sync()
++        }
++
++        func sync() {
++            _ = runtime.flush()
++            var container = runtime.root.kind == .scene3D ? runtime.root : nil
++            runtime.root.forEachDescendant { if $0.kind == .scene3D { container = $0 } }
++            guard let container else { XCTFail("missing real scene"); return }
++            container.frame = CGRect(x: 0, y: 0, width: 100, height: 100)
++            driver.sync(container)
++        }
++
++        func draw(width: Int = 100, height: Int = 100) -> Bool {
++            driver.draw(width: width, height: height)
++        }
++
++        func asciiValue() -> Value? {
++            var container = runtime.root.kind == .scene3D ? runtime.root : nil
++            runtime.root.forEachDescendant { if $0.kind == .scene3D { container = $0 } }
++            return container?.style.scene3d.asRecord?["ascii"]
++        }
++    }
++
++    private func expected(_ original: [UInt8], width: Int, height: Int, intensity: Double) -> [UInt8] {
++        var result = original
++        for y in 0..<height {
++            for x in 0..<width {
++                let u = (Double(x) + 0.5) / Double(width) - 0.5
++                let v = ((Double(y) + 0.5) / Double(height) - 0.5) * 1.12
++                let r = hypot(u, v)
++                let t = min(1.0, max(0.0, (r - 0.3) / 0.49))
++                let multiplier = 1 - intensity * t * t * (3 - 2 * t)
++                let at = (y * width + x) * 4
++                for c in at..<at + 3 { result[c] = UInt8((Double(original[c]) * multiplier).rounded(.toNearestOrEven)) }
++            }
++        }
++        return result
++    }
++
++    private func match(_ actual: [UInt8], _ reference: [UInt8], file: StaticString = #filePath, line: UInt = #line) {
++        XCTAssertEqual(actual.count, reference.count, file: file, line: line)
++        guard actual.count == reference.count else { return }
++        let maxDifference = zip(actual, reference).reduce(0) { max($0, abs(Int($1.0) - Int($1.1))) }
++        XCTAssertLessThanOrEqual(maxDifference, 1, file: file, line: line)
++        for i in stride(from: 3, to: actual.count, by: 4) {
++            XCTAssertEqual(actual[i], reference[i], file: file, line: line)
++        }
++    }
++
++    func testVignetteChangesActualSceneCornersAndPreservesCenterAndAlpha() throws {
++        let stage = try Stage()
++        XCTAssertTrue(stage.draw())
++        let before = stage.driver.pixels
++        XCTAssertEqual(before.count, 100 * 100 * 4)
++        guard before.count == 100 * 100 * 4 else { return }
++        XCTAssertGreaterThan(Set(before).count, 2)
++        XCTAssertEqual(Array(before[0..<4]), [255, 255, 255, 255])
++        XCTAssertFalse(stage.driver.wantsClock)
++        stage.runtime.set("shade", .double(1))
++        stage.sync()
++        XCTAssertTrue(stage.draw())
++        let after = stage.driver.pixels
++        XCTAssertTrue(after != before, "PORTABLE_VIGNETTE_REQUIRED actual Scene3D ignored vignette")
++        match(after, expected(before, width: 100, height: 100, intensity: 1))
++        XCTAssertEqual(after[3], 255)
++        XCTAssertLessThanOrEqual(abs(Int(after[0]) - 7), 1)
++        let at = (50 * 100 + 50) * 4
++        XCTAssertEqual(after[at..<at + 4], before[at..<at + 4])
++        XCTAssertFalse(stage.driver.wantsClock)
++        stage.sync()
++        XCTAssertFalse(stage.draw())
++        stage.runtime.set("shade", .double(0.4))
++        stage.sync()
++        XCTAssertTrue(stage.draw())
++        match(stage.driver.pixels, expected(before, width: 100, height: 100, intensity: 0.4))
++        stage.runtime.set("shade", .double(0))
++        stage.sync()
++        XCTAssertTrue(stage.draw())
++        XCTAssertEqual(stage.driver.pixels, before)
++    }
++
++    func testVignetteConfigurationResizeAndRelease() throws {
++        let stage = try Stage()
++        XCTAssertTrue(stage.draw(width: 31, height: 23))
++        let base = stage.driver.pixels
++        XCTAssertEqual(base.count, 31 * 23 * 4)
++        stage.runtime.set("shade", .double(2))
++        stage.sync()
++        XCTAssertTrue(stage.draw(width: 31, height: 23))
++        let enabled = stage.driver.pixels
++        match(enabled, expected(base, width: 31, height: 23, intensity: 1))
++        XCTAssertTrue(enabled != base)
++        let bytes = stage.driver.bufferBytes
++        stage.runtime.set("linearMode", .bool(true))
++        stage.sync()
++        XCTAssertTrue(stage.draw(width: 31, height: 23))
++        XCTAssertEqual(stage.driver.pixels, base)
++        stage.runtime.set("linearMode", .bool(false))
++        stage.runtime.set("asciiMode", .bool(true))
++        stage.sync()
++        XCTAssertEqual(stage.asciiValue()?.asRecord?["enabled"], .bool(true))
++        XCTAssertTrue(stage.draw(width: 31, height: 23))
++        XCTAssertEqual(stage.driver.pixels, base)
++        stage.runtime.set("asciiMode", .bool(false))
++        stage.sync()
++        XCTAssertEqual(stage.asciiValue()?.asRecord?["enabled"], .bool(false))
++        XCTAssertTrue(stage.draw(width: 31, height: 23))
++        XCTAssertEqual(stage.driver.pixels, enabled)
++        XCTAssertEqual(stage.driver.bufferBytes, bytes)
++        stage.driver.release()
++        XCTAssertLessThan(stage.driver.bufferBytes, 1000)
++        XCTAssertTrue(stage.draw(width: 31, height: 23))
++        XCTAssertEqual(stage.driver.pixels, enabled)
++        XCTAssertTrue(stage.draw(width: 97, height: 129))
++        let resized = stage.driver.pixels
++        stage.runtime.set("shade", .double(-1))
++        stage.sync()
++        XCTAssertTrue(stage.draw(width: 97, height: 129))
++        match(resized, expected(stage.driver.pixels, width: 97, height: 129, intensity: 1))
++        XCTAssertFalse(stage.driver.wantsClock)
++    }
++
++    func testOrdinaryVignetteIgnoresEnabledASCIIRecordsButKeepsDisabledRecords() throws {
++        let stage = try Stage(asciiAsArgument: true)
++        XCTAssertTrue(stage.draw(width: 31, height: 23))
++        let base = stage.driver.pixels
++        stage.runtime.set("shade", .double(1))
++        stage.sync()
++        XCTAssertTrue(stage.draw(width: 31, height: 23))
++        let enabled = stage.driver.pixels
++        XCTAssertTrue(enabled != base)
++        let records: [(Value, Bool)] = [
++            (.record(["enabled": .bool(false), "cell": .list([.int(6), .int(10)])]), true),
++            (.record(["enabled": .bool(true), "cell": .list([.int(6), .int(10)])]), false),
++            (.record(["cell": .list([.int(6), .int(10)])]), false),
++            (.record([:]), false),
++            (.bool(true), false),
++            (.bool(false), true),
++            (.null, true)
++        ]
++        for (value, ordinary) in records {
++            stage.runtime.set("asciiMode", value)
++            stage.sync()
++            XCTAssertEqual(stage.asciiValue() ?? .null, value)
++            _ = stage.draw(width: 31, height: 23)
++            XCTAssertEqual(stage.driver.pixels, ordinary ? enabled : base)
++        }
++    }
++
++    func testVignetteMultipliesCompositedEmitterSprites() throws {
++        let runtime = LoomRuntime(document: try LoomCompiler.compile("""
++        state shade = 0.0
++        Scene3D(camera: .ortho(size: 4, position: [0, 0, 10], target: [0, 0, 0]), background: "#ffffff", shadows: false, vignette: shade, paused: true) {
++            Emitter3D(image: "spark", rate: 2, life: 3, velocity: 0, size: 0.5, warmUp: 0.6).position([1.5, 1.5, 0])
++        }.frame(width: 100, height: 100)
++        """), trust: .app)
++        let driver = SceneDriver3D(trust: .app)
++        let sprite = try XCTUnwrap(SceneSprite3D(width: 1, height: 1, bgra: [0, 0, 255, 255]))
++        func redraw(_ shade: Double) throws -> [UInt8] {
++            runtime.set("shade", .double(shade))
++            _ = runtime.flush()
++            var scene = runtime.root.kind == .scene3D ? runtime.root : nil
++            runtime.root.forEachDescendant { if $0.kind == .scene3D { scene = $0 } }
++            let element = try XCTUnwrap(scene)
++            element.frame = CGRect(x: 0, y: 0, width: 100, height: 100)
++            driver.sync(element)
++            XCTAssertTrue(driver.draw(width: 100, height: 100) { $0 == "spark" ? sprite : nil })
++            XCTAssertFalse(driver.wantsClock)
++            return driver.pixels
++        }
++        let base = try redraw(0)
++        XCTAssertEqual(base.count, 100 * 100 * 4)
++        guard base.count == 100 * 100 * 4 else { return }
++        let reference = expected(base, width: 100, height: 100, intensity: 1)
++        let red = try XCTUnwrap(stride(from: 0, to: base.count, by: 4).first {
++            base[$0] == 255 && base[$0 + 1] == 0 && base[$0 + 2] == 0 && base[$0 + 3] == 255 && reference[$0] < 250
++        }, "Expected a real composited emitter pixel in the vignette region")
++        let enabled = try redraw(1)
++        XCTAssertEqual(enabled.count, base.count)
++        guard enabled.count == base.count else { return }
++        XCTAssertLessThan(enabled[red], base[red])
++        match(enabled, reference)
++        XCTAssertEqual(try redraw(0), base)
++    }
++
++}
+diff --git a/Tests/Loom3DPortableTests/SceneVignetteRasterTests.swift b/Tests/Loom3DPortableTests/SceneVignetteRasterTests.swift
+new file mode 100644
+index 0000000..93a5edf
+--- /dev/null
++++ b/Tests/Loom3DPortableTests/SceneVignetteRasterTests.swift
+@@ -0,0 +1,55 @@
++@testable import Loom3D
++import Foundation
++import XCTest
++
++final class SceneVignetteRasterTests: XCTestCase {
++    func testInvalidAndDisabledRequestsDoNotWrite() {
++        let original: [UInt8] = [1, 2, 3, 4]
++        for (w, h) in [(0, 1), (-1, 1), (Int.max, Int.max), (16385, 1), (2, 1)] {
++            var pixels = original
++            XCTAssertFalse(SceneVignette3D.apply(1, width: w, height: h, pixels: &pixels))
++            XCTAssertEqual(pixels, original)
++        }
++        for strength: Float in [0, -1, .nan, .infinity, -.infinity] {
++            var pixels = original
++            XCTAssertFalse(SceneVignette3D.apply(strength, width: 1, height: 1, pixels: &pixels))
++            XCTAssertEqual(pixels, original)
++        }
++        XCTAssertEqual(SceneVignette3D.intensity(2), 1)
++        XCTAssertEqual(SceneVignette3D.intensity(1, linear: true), 0)
++        XCTAssertEqual(SceneVignette3D.intensity(1, ascii: true), 0)
++    }
++
++    func testPremultipliedColorsAgainstIndependentScalarFormula() {
++        for (w, h) in [(1, 1), (3, 3), (31, 23), (64, 48), (97, 129)] {
++            var original = [UInt8]()
++            for y in 0..<h {
++                for x in 0..<w {
++                    let a = (x * 19 + y * 31 + 97) % 256
++                    original += [UInt8((x * 41 + y * 13) % (a+1)), UInt8((x * 23 + y * 7) % (a+1)),
++                                 UInt8((x * 17 + y * 29) % (a+1)), UInt8(a)]
++                }
++            }
++            for intensity: Float in [0.013, 0.25, 0.5, 1] {
++                var pixels = original
++                XCTAssertTrue(SceneVignette3D.apply(intensity, width: w, height: h, pixels: &pixels))
++                for y in 0..<h {
++                    for x in 0..<w {
++                        let dx = (Double(x) + 0.5) / Double(w) - 0.5
++                        let dy = ((Double(y) + 0.5) / Double(h) - 0.5) * 1.12
++                        let t = min(1.0, max(0.0, (hypot(dx, dy) - 0.3) / 0.49))
++                        let factor = 1 - Double(intensity) * t * t * (3 - 2 * t)
++                        let at = (y*w+x)*4
++                        XCTAssertEqual(pixels[at+3], original[at+3])
++                        for c in at..<at+3 {
++                            let expected = Int((Double(original[c]) * factor).rounded(.toNearestOrEven))
++                            XCTAssertLessThanOrEqual(abs(Int(pixels[c])-expected), 1)
++                            XCTAssertLessThanOrEqual(pixels[c], original[c])
++                            XCTAssertLessThanOrEqual(pixels[c], pixels[at+3])
++                        }
++                    }
++                }
++            }
++        }
++    }
++}
+diff --git a/Tests/Loom3DTests/SceneVignetteMetalTests.swift b/Tests/Loom3DTests/SceneVignetteMetalTests.swift
+new file mode 100644
+index 0000000..14fa615
+--- /dev/null
++++ b/Tests/Loom3DTests/SceneVignetteMetalTests.swift
+@@ -0,0 +1,71 @@
++import Metal
++import XCTest
++@testable import Loom3D
++
++final class SceneVignetteMetalTests: XCTestCase {
++    func testOrdinaryMultiplyMatchesNativeMetalOnUniformSamples() throws {
++        guard MTLCreateSystemDefaultDevice() != nil else { throw XCTSkip("Metal unavailable; native vignette not verified") }
++        let metal = try XCTUnwrap(Metal3D.shared())
++        let pipeline = try XCTUnwrap(metal.glyphResources(wait: true)?.vignette)
++        let depthState = try XCTUnwrap(metal.ignoreDepth)
++        let rgba: [UInt8] = [77, 123, 6, 160]
++        for (w,h) in [(1,1), (3,3), (31,23), (128,96), (97,129)] {
++            for strength: Float in [0.25, 0.5, 1] {
++                let targetDescriptor = MTLTextureDescriptor.texture2DDescriptor(pixelFormat: .bgra8Unorm, width: w, height: h, mipmapped: false)
++                targetDescriptor.usage = .renderTarget
++                targetDescriptor.storageMode = .shared
++                let target = try XCTUnwrap(metal.device.makeTexture(descriptor: targetDescriptor))
++                func attachment(_ format: MTLPixelFormat) throws -> MTLTexture {
++                    let d = MTLTextureDescriptor()
++                    d.textureType = .type2DMultisample
++                    d.pixelFormat = format
++                    d.width = w
++                    d.height = h
++                    d.sampleCount = Metal3D.sampleCount
++                    d.storageMode = .private
++                    d.usage = .renderTarget
++                    return try XCTUnwrap(metal.device.makeTexture(descriptor: d))
++                }
++                let color = try attachment(.bgra8Unorm)
++                let depth = try attachment(.depth32Float)
++                let pass = MTLRenderPassDescriptor()
++                pass.colorAttachments[0].texture = color
++                pass.colorAttachments[0].resolveTexture = target
++                pass.colorAttachments[0].loadAction = .clear
++                pass.colorAttachments[0].storeAction = .multisampleResolve
++                pass.colorAttachments[0].clearColor = MTLClearColor(red: Double(rgba[0])/255, green: Double(rgba[1])/255, blue: Double(rgba[2])/255, alpha: Double(rgba[3])/255)
++                pass.depthAttachment.texture = depth
++                pass.depthAttachment.loadAction = .clear
++                pass.depthAttachment.clearDepth = 1
++                pass.depthAttachment.storeAction = .dontCare
++                let command = try XCTUnwrap(metal.queue.makeCommandBuffer())
++                let encoder = try XCTUnwrap(command.makeRenderCommandEncoder(descriptor: pass))
++                var uniforms = Uniforms3D()
++                uniforms.clock.y = strength
++                encoder.setRenderPipelineState(pipeline)
++                encoder.setDepthStencilState(depthState)
++                encoder.setCullMode(.none)
++                encoder.setFragmentBytes(&uniforms, length: MemoryLayout<Uniforms3D>.stride, index: 0)
++                encoder.drawPrimitives(type: .triangle, vertexStart: 0, vertexCount: 3)
++                encoder.endEncoding()
++                command.commit()
++                command.waitUntilCompleted()
++                XCTAssertEqual(command.status, .completed)
++                XCTAssertNil(command.error)
++                var gpu = [UInt8](repeating: 0, count: w*h*4)
++                target.getBytes(&gpu, bytesPerRow: w*4, from: MTLRegionMake2D(0,0,w,h), mipmapLevel: 0)
++                for i in stride(from: 0, to: gpu.count, by: 4) { gpu.swapAt(i, i+2) }
++                var cpu = [UInt8]()
++                for _ in 0..<w*h { cpu += rgba }
++                XCTAssertTrue(SceneVignette3D.apply(strength, width: w, height: h, pixels: &cpu))
++                let delta = zip(cpu, gpu).reduce(0) { max($0, abs(Int($1.0)-Int($1.1))) }
++                XCTAssertLessThanOrEqual(delta, 1, "actual native pipeline \(w)x\(h), intensity \(strength)")
++                for i in stride(from: 3, to: gpu.count, by: 4) {
++                    XCTAssertEqual(cpu[i], rgba[3])
++                    XCTAssertEqual(gpu[i], rgba[3])
++                }
++                print("Vignette CPU/Metal on \(metal.device.name), \(w)x\(h), intensity \(strength), maximum byte delta \(delta)")
++            }
++        }
++    }
++}
+diff --git a/docs/loom3d.md b/docs/loom3d.md
+index 3c31af6..1534f79 100644
+--- a/docs/loom3d.md
++++ b/docs/loom3d.md
+@@ -133,7 +133,7 @@ LoomDesktop on Linux and Windows has no Metal: `SceneDriver3D` runs the same sce
+ - `Emitter3D` uses the same seeded simulation as Metal. The CPU renderer draws the particles as textured quads with four coverage samples per pixel. It supports sprite sheets, frame blending, stretch and additive or alpha blending. In a linear scene it blends the sprites in linear light.
+ - Only app documents can load sprite images. The desktop host reads them from its image provider or the `--media` map. It keeps up to 4,194,304 source pixels per scene, at most 1,048,576 per image and 2048 per side. The sum of clipped sprite bounds per frame is limited to four times the picture area or 65,536 pixels, whichever is larger.
+ - The renderer skips contact and cloud shadows, `.ascii` looks, glyph materials, grass, `Particles3D`, tilt-shift and `Panel3D`.
+-- Shader materials draw as `lambert`. Linear colour and `.gloss` fall back to ordinary `pbr` lighting. `mist`, `vignette` and `idleFps` are ignored.
++- Shader materials draw as `lambert`. Linear colour and `.gloss` fall back to ordinary `pbr` lighting. `mist` and `idleFps` are ignored. Ordinary non-linear scenes support `vignette`, with the same corner-darkening formula as Metal and no changes to alpha.
+ - A picture is at most 2048 px on its longest side.
+ 
+ ## Demos and tests

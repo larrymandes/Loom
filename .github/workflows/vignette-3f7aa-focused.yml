@@ -1,0 +1,267 @@
+name: Verify ordinary Scene3D vignette after Emitter3D merge
+on:
+  push:
+    branches: [dot-vignette-3f7aa-focused]
+    paths:
+      - '.github/workflows/vignette-3f7aa-focused.yml'
+      - '.dot-vignette/SceneVignette-private.patch'
+concurrency:
+  group: vignette-verify-${{ github.ref }}
+  cancel-in-progress: false
+permissions:
+  contents: read
+jobs:
+  portable:
+    name: Scene3D vignette on ${{ matrix.os }}
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 120
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-24.04, windows-latest]
+    env:
+      OFFICIAL_BASE: 3f7aa139ddbe6bd8c177250df383bcc4958b6523
+      OVERLAY_SHA: 316f280fe84604072d9dae76b42fa838aae4de7973ab8687c0b79ac4b85c4331
+      DRIVER_TEST_SHA: 9e9c2084ce1ee930a75c0b938ded13211f89d7f8befd2722426bbf14cba65158
+      MANIFEST_BLOB: 4ae8819d88c1f4c85fb58bd5ffa446b6292d7209
+      LOOM_PORTABLE: '1'
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+        with:
+          ref: ${{ github.sha }}
+          path: overlay
+          persist-credentials: false
+      - name: Fetch exact official base without credentials and inject only negative control
+        shell: bash
+        run: |
+          set -euo pipefail
+          test "$GITHUB_REF" = refs/heads/dot-vignette-3f7aa-focused
+          test "$(git -C overlay rev-parse HEAD)" = "$GITHUB_SHA"
+          [[ "$OFFICIAL_BASE" =~ ^[0-9a-f]{40}$ ]]
+          [[ "$OVERLAY_SHA" =~ ^[0-9a-f]{64}$ ]]
+          root=$(pwd -P)
+          : > "$root/empty-gitconfig"
+          mkdir "$root/vignette-logs"
+          patch="$root/reviewed.patch"
+          git -C overlay cat-file blob "$GITHUB_SHA:.dot-vignette/SceneVignette-private.patch" > "$patch"
+          test "$(sha256sum "$patch" | cut -d' ' -f1)" = "$OVERLAY_SHA"
+          mkdir upstream
+          git -C upstream init
+          git -C upstream config core.autocrlf false
+          git -C upstream config core.eol lf
+          env -u GITHUB_TOKEN -u GH_TOKEN GIT_TERMINAL_PROMPT=0 GIT_CONFIG_NOSYSTEM=1 GIT_CONFIG_GLOBAL="$root/empty-gitconfig" git -C upstream -c credential.helper= -c credential.interactive=never -c http.extraHeader= fetch --no-tags --depth=1 https://github.com/TelegramMessenger/Loom.git "$OFFICIAL_BASE"
+          git -C upstream checkout --detach FETCH_HEAD
+          test "$(git -C upstream rev-parse HEAD)" = "$OFFICIAL_BASE"
+          test -z "$(git -C upstream status --porcelain --untracked-files=all)"
+          git -C upstream apply --check --whitespace=error-all "$patch"
+          bash upstream/scripts/unsafe-diff.sh - < "$patch"
+          test "$(git -C upstream hash-object Package.swift)" = "$MANIFEST_BLOB"
+          test "$(git -C upstream hash-object Sources/Loom3D/Portable/SceneDriver3D.swift)" = 683668f3c92b2e9345666cc681f531d583282dd0
+          test "$(git -C upstream hash-object Sources/Loom3D/Portable/SceneRaster3D.swift)" = 9bd832b265c2edebb0c4cdbbdaa23810f767bb81
+          cat > "$root/vignette-logs/owner-blobs.txt" <<'BLOBS'
+          5c9416b39a596f80731742e1e18e2d996e860c95 Sources/Loom3D/Portable/Emitter3D.swift
+          e616c435a220783efd86795ec7375b57adad0d85 Sources/Loom3D/Portable/RasterEmitter3D.swift
+          a2a9dab2ddc38e970f1782050d96ef51de33f6a4 Sources/Loom3D/Portable/RasterLane3D.swift
+          508efed6ad23524d572c24837b41a87ce880e19a Sources/Loom3D/Portable/SceneSprite3D.swift
+          f8c714211e2f8e5e88024a5de7b3821cdb7ba051 Sources/Loom3D/Portable/Physics3D.swift
+          12b1e6f1d01e5ca543b003e680a89bd375204959 Tests/Loom3DPortableTests/Emitter3DTests.swift
+          8cbceb477077cdf6e26aae57c27a71e351280fbb Tests/Loom3DPortableTests/SceneDriverEmitterTests.swift
+          fcb5462d6dab6b268afa0046cce17fcf9468b5b3 Tests/Loom3DPortableTests/SceneSprite3DTests.swift
+          da71feb43329b8209e0ef7a124574bf720bed1cb Tests/Loom3DPortableTests/SceneDriver3DTests.swift
+          1687277cd23e8d71780276645b6d2cf5509fa168 Tests/Loom3DPortableTests/SceneRaster3DTests.swift
+          5dccb3ea9e9fb3f7e93744db8ef058ff6955ef43 Tests/Loom3DPortableTests/ScenePhysics3DTests.swift
+          4464d814556a2d64bf019345a0c199c429321cc5 Tests/Loom3DPhysicsTests/AdmissionFuzzTests.swift
+          01af8910cd639755bbc871ebfbe0968a8ab67db0 Tests/Loom3DPhysicsTests/HeightfieldLookupTests.swift
+          b24df1da20f6b61f56e818e6550f9eca7208efbe Tests/Loom3DPhysicsTests/HingeOrientationTests.swift
+          49271a4ae2d5c2b390b658f31b32cdac37045778 Tests/Loom3DPhysicsTests/HullFacePointTests.swift
+          8c8fdd09a8ccafdf6873dfe05a22a11f4da24318 Tests/Loom3DPhysicsTests/JointedSweepTests.swift
+          5967bd87385d6588a75f5d0e5c7eb14c899d6860 Tests/Loom3DPhysicsTests/PhysicsTests.swift
+          da30c4a271fe30ed9e3ed82a79a33dc48b7a1c8e Tests/Loom3DPhysicsTests/SlowKinematicTests.swift
+          7915b5ee54e7e93096374bb17a534ecfebdad50d Tests/Loom3DPhysicsTests/TriangleRayTests.swift
+          560f368295ba5970a8f15841d1736eb92977a7c5 Devkit/desktop/Sources/LoomDesktop/Scenes.swift
+          38ee6c56eaa141740d94b9794618776f0d33f308 Devkit/desktop/Tests/LoomDesktopTests/SceneEmitterTests.swift
+          BLOBS
+          cat > "$root/focus-manifest.sh" <<'BASH'
+          check_owner() {
+            local blob path
+            while read -r blob path; do
+              test "$(git hash-object "$path")" = "$blob" || { echo "Owner blob mismatch: $path"; return 1; }
+            done < "$logs/owner-blobs.txt"
+          }
+          focus_manifest() {
+            test "$(git hash-object Package.swift)" = "$MANIFEST_BLOB"
+            check_owner
+            git status --porcelain --untracked-files=all > "$logs/$phase-before.status"
+            git diff --binary > "$root/$phase-before.diff"
+            cp Package.swift "$root/$phase-official-manifest.swift"
+            manifest_saved=1
+            swift package dump-package > "$logs/$phase-manifest-before.json"
+            cat >> Package.swift <<'SWIFT'
+
+          package.targets.removeAll { $0.type == .test && !["Loom3DPortableTests", "Loom3DPhysicsTests"].contains($0.name) }
+          SWIFT
+            swift package dump-package > "$logs/$phase-manifest-focused.json"
+            python - "$logs" "$phase" <<'PY'
+          import json, pathlib, sys
+          logs, phase = pathlib.Path(sys.argv[1]), sys.argv[2]
+          before = json.loads((logs / (phase + "-manifest-before.json")).read_text())
+          after = json.loads((logs / (phase + "-manifest-focused.json")).read_text())
+          keep = {"Loom3DPortableTests", "Loom3DPhysicsTests"}
+          assert {t["name"] for t in after["targets"] if t["type"] == "test"} == keep
+          assert keep.issubset({t["name"] for t in before["targets"] if t["type"] == "test"})
+          expected = dict(before)
+          expected["targets"] = [t for t in before["targets"] if t["type"] != "test" or t["name"] in keep]
+          assert after == expected, "Only unrelated test targets may be removed; all product targets/dependencies must match"
+          print("Diagnostic only, identical product graph and unchanged complete selected test targets: " + phase)
+          PY
+            printf '%s: original manifest %s; only unrelated test targets removed, product graph JSON equality proved\n' "$phase" "$MANIFEST_BLOB" | tee -a "$logs/focus-scope.log"
+          }
+          restore_manifest() {
+            if [[ "${manifest_saved:-0}" == 0 ]]; then return 0; fi
+            cp "$root/$phase-official-manifest.swift" Package.swift
+            test "$(git hash-object Package.swift)" = "$MANIFEST_BLOB"
+            git status --porcelain --untracked-files=all > "$logs/$phase-after.status"
+            cmp "$logs/$phase-before.status" "$logs/$phase-after.status"
+            git diff --binary > "$root/$phase-after.diff"
+            cmp "$root/$phase-before.diff" "$root/$phase-after.diff"
+            check_owner
+            if [[ "$phase" == baseline ]]; then
+              test "$(sha256sum Tests/Loom3DPortableTests/SceneVignetteDriverTests.swift | cut -d' ' -f1)" = "$DRIVER_TEST_SHA"
+            else
+              sha256sum -c "$logs/candidate.sha256"
+            fi
+            manifest_saved=0
+            printf '%s: restored exact manifest, owner blobs, overlay diff and status\n' "$phase" | tee -a "$logs/focus-scope.log"
+          }
+          BASH
+          (cd upstream; logs="$root/vignette-logs"; source "$root/focus-manifest.sh"; check_owner)
+          test_path=Tests/Loom3DPortableTests/SceneVignetteDriverTests.swift
+          test ! -e "upstream/$test_path"
+          git -C upstream apply --check --whitespace=error-all --include="$test_path" "$patch"
+          git -C upstream apply --whitespace=error-all --include="$test_path" "$patch"
+          test "$(sha256sum "upstream/$test_path" | cut -d' ' -f1)" = "$DRIVER_TEST_SHA"
+          git -C upstream diff --exit-code
+          test "$(git -C upstream status --porcelain --untracked-files=all)" = "?? $test_path"
+          printf 'Official base %s\nOverlay commit %s\nPatch SHA256 %s\nBaseline driver test SHA256 %s\n' "$OFFICIAL_BASE" "$GITHUB_SHA" "$OVERLAY_SHA" "$DRIVER_TEST_SHA" | tee "$root/vignette-logs/provenance.log"
+      - name: Import official Swift signing keys
+        if: runner.os == 'Linux'
+        shell: bash
+        run: curl --fail --silent --show-error --location --compressed https://www.swift.org/keys/all-keys.asc | gpg --batch --import -
+      - uses: swift-actions/setup-swift@364295d9c23900ce04d4e5cc708387921b4e50f9
+        if: runner.os == 'Linux'
+        with:
+          swift-version: '6.2.3'
+      - uses: compnerd/gha-setup-swift@57fe462cd3c7b05ae8fcff79b00719312e305257
+        if: runner.os == 'Windows'
+        with:
+          swift-version: swift-6.2.3-release
+          swift-build: 6.2.3-RELEASE
+      - name: Prove actual pristine SceneDriver regression before applying candidate
+        shell: bash
+        working-directory: upstream
+        run: |
+          set -euo pipefail
+          root=$(cd .. && pwd -P)
+          logs="$root/vignette-logs"
+          patch="$root/reviewed.patch"
+          unset GITHUB_TOKEN GH_TOKEN
+          export GIT_TERMINAL_PROMPT=0 GIT_CONFIG_NOSYSTEM=1 GIT_CONFIG_GLOBAL="$root/empty-gitconfig"
+          swift --version | tee "$logs/swift-version.log"
+          grep -E 'Swift version 6\.2\.3([ .(-]|$)' "$logs/swift-version.log"
+          test_flags=(--jobs 4 -v)
+          if [[ "$RUNNER_OS" == Windows ]]; then
+            test_flags=(--jobs 2 -v -Xlinker /STACK:8388608)
+            export MSYS2_ARG_CONV_EXCL=/STACK:
+          fi
+          test_path=Tests/Loom3DPortableTests/SceneVignetteDriverTests.swift
+          test "$(sha256sum "$test_path" | cut -d' ' -f1)" = "$DRIVER_TEST_SHA"
+          git diff --exit-code
+          test "$(git status --porcelain --untracked-files=all)" = "?? $test_path"
+          source "$root/focus-manifest.sh"
+          phase=baseline
+          manifest_saved=0
+          trap restore_manifest EXIT
+          focus_manifest
+          set +e
+          swift test "${test_flags[@]}" --filter 'SceneVignetteDriverTests.*testVignetteChangesActualSceneCornersAndPreservesCenterAndAlpha' > "$logs/baseline.log" 2>&1
+          baseline_status=$?
+          set -e
+          if [[ "$baseline_status" == 0 ]]; then tail -n 50 "$logs/baseline.log"; exit 1; fi
+          if ! grep -E 'Test Case .*SceneVignetteDriverTests.*testVignetteChangesActualSceneCornersAndPreservesCenterAndAlpha.*failed' "$logs/baseline.log" || ! grep -E 'Executed 1 tests?, with [1-9][0-9]* failures?' "$logs/baseline.log" || ! grep -E 'SceneVignetteDriverTests\.swift:.*PORTABLE_VIGNETTE_REQUIRED' "$logs/baseline.log"; then
+            grep -Ei 'error:|failed|fatal|terminated|exit code|stack dump' "$logs/baseline.log" | tail -n 80 || true
+            tail -n 80 "$logs/baseline.log"
+            exit 1
+          fi
+          if grep -E 'Test Case .*testVignetteChangesActualSceneCornersAndPreservesCenterAndAlpha.*skipped' "$logs/baseline.log"; then exit 1; fi
+          restore_manifest
+          trap - EXIT
+          rm -- "$test_path"
+          git diff --exit-code
+          test -z "$(git status --porcelain --untracked-files=all)"
+          rm -rf -- .build
+          test ! -e .build
+          git apply --check --whitespace=error-all "$patch"
+          git apply --whitespace=error-all "$patch"
+          git diff --check
+          cat > "$logs/candidate.sha256" <<'HASHES'
+          ca29fcb671b5a8e043d34a0fa62c59b77abf06d6c4bfa2147ed21c16b1f3911b  Devkit/desktop/README.md
+          5fb447a17ef46f2152049ac630b47b765b701c2f169c7435f01d36e4cea54f0f  Sources/Loom3D/Portable/SceneDriver3D.swift
+          51a8341361e322325b4ec18325f432af86ac996c6de58aaa43460cf4e9293be0  Sources/Loom3D/Portable/SceneRaster3D.swift
+          93812e05a545f28224aebefd842571d489ca54b0f9d51ae795dab59d0231390c  Sources/Loom3D/Portable/SceneVignette3D.swift
+          38d0876c197798f5077ed18d0a777635d4656971c106e058344f0776acb18bd5  Sources/Loom3D/ScenePlugin.swift
+          9e9c2084ce1ee930a75c0b938ded13211f89d7f8befd2722426bbf14cba65158  Tests/Loom3DPortableTests/SceneVignetteDriverTests.swift
+          aebdd71341dff1079bca98440a5b21982eea34935c0f860c55871210baf2e879  Tests/Loom3DPortableTests/SceneVignetteRasterTests.swift
+          c680f47b8dfa6e73ffdc1f9f7c92ceed7ca4814a012714318ee9eb2bef88820c  Tests/Loom3DTests/SceneVignetteMetalTests.swift
+          f7b2b7e6dedc2ef69766a339f53fc3351efe74ba442bf98cb41cf81c10511469  docs/loom3d.md
+          HASHES
+          sha256sum -c "$logs/candidate.sha256" | tee "$logs/candidate-hashes.log"
+          check_owner
+      - name: Run actual clean portable Scene3D tests
+        shell: bash
+        working-directory: upstream
+        run: |
+          set -euo pipefail
+          root=$(cd .. && pwd -P)
+          logs="$root/vignette-logs"
+          unset GITHUB_TOKEN GH_TOKEN
+          export GIT_TERMINAL_PROMPT=0 GIT_CONFIG_NOSYSTEM=1 GIT_CONFIG_GLOBAL="$root/empty-gitconfig"
+          sha256sum -c "$logs/candidate.sha256"
+          source "$root/focus-manifest.sh"
+          phase=candidate
+          manifest_saved=0
+          trap restore_manifest EXIT
+          focus_manifest
+          set +e
+          if [[ "$RUNNER_OS" == Windows ]]; then
+            MSYS2_ARG_CONV_EXCL=/STACK: swift test --jobs 2 -v -Xlinker /STACK:8388608 --filter 'Loom3DPortableTests|Loom3DPhysicsTests' > "$logs/candidate.log" 2>&1
+          else
+            swift test --jobs 4 -v --filter 'Loom3DPortableTests|Loom3DPhysicsTests' > "$logs/candidate.log" 2>&1
+          fi
+          rc=$?
+          set -e
+          if [[ "$rc" -ne 0 ]]; then
+            grep -Ei 'error:|failed|fatal|terminated|exit code|stack dump' "$logs/candidate.log" | tail -n 100 || true
+            tail -n 80 "$logs/candidate.log"
+            exit "$rc"
+          fi
+          grep -E 'Test Suite .*passed|Executed .* test' "$logs/candidate.log"
+          for test_name in \
+            testVignetteChangesActualSceneCornersAndPreservesCenterAndAlpha \
+            testVignetteConfigurationResizeAndRelease \
+            testOrdinaryVignetteIgnoresEnabledASCIIRecordsButKeepsDisabledRecords \
+            testVignetteMultipliesCompositedEmitterSprites \
+            testInvalidAndDisabledRequestsDoNotWrite \
+            testPremultipliedColorsAgainstIndependentScalarFormula; do
+            grep -E "Test Case .*SceneVignette.*${test_name}.*passed" "$logs/candidate.log"
+          done
+          for suite in SceneVignetteDriverTests SceneVignetteRasterTests ScenePhysics3DTests SceneDriverEmitterTests Emitter3DTests SceneSprite3DTests SceneDriver3DTests SceneRaster3DTests AdmissionFuzzTests HeightfieldLookupTests HingeOrientationTests HullFacePointTests JointedSweepTests Loom3DPhysicsTests SlowKinematicTests TriangleRayTests; do
+            grep -E "Test Suite '$suite' passed" "$logs/candidate.log"
+          done
+          restore_manifest
+          trap - EXIT
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        if: always()
+        with:
+          name: vignette-portable-${{ matrix.os }}
+          path: vignette-logs/
+          if-no-files-found: warn
