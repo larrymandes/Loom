@@ -93,9 +93,9 @@ final class TiltShiftMetalControlTests: XCTestCase {
         descriptor.fragmentFunction = try XCTUnwrap(library.makeFunction(name: "loom3dDiagnosticRed"))
         descriptor.colorAttachments[0].pixelFormat = .bgra8Unorm
         let pipeline = try device.makeRenderPipelineState(descriptor: descriptor)
-        let initial = (0..<width * height).flatMap { _ in [UInt8(17), 33, 65, 127] }
-        let green = (0..<width * height).flatMap { _ in [UInt8(0), 255, 0, 255] }
-        let red = (0..<width * height).flatMap { _ in [UInt8(0), 0, 255, 255] }
+        let initial = (0..<width * height).flatMap { _ -> [UInt8] in [17, 33, 65, 127] }
+        let green = (0..<width * height).flatMap { _ -> [UInt8] in [0, 255, 0, 255] }
+        let red = (0..<width * height).flatMap { _ -> [UInt8] in [0, 0, 255, 255] }
         for storage in [MTLStorageMode.shared, .private] {
             let label = storage == .shared ? "shared" : "private"
             let target = try inputTexture(initial, storage: storage, device: device, queue: queue)
@@ -158,7 +158,7 @@ final class TiltShiftMetalControlTests: XCTestCase {
             XCTAssertEqual(mip.width, 2, label)
             XCTAssertEqual(mip.height, 2, label)
             let actualMip = try blitRead(mip, device: device, queue: queue, name: label + "-mip-readback")
-            let expectedMip = down.flatMap { [UInt8(0), 0, $0, $0] }
+            let expectedMip = down.flatMap { value -> [UInt8] in [0, 0, value, value] }
             report(label + "-first-mip", actualMip, expectedMip, tolerance: 2)
             let actualFinal = try blitRead(target, device: device, queue: queue, name: label + "-final-readback")
             XCTAssertNotEqual(actualFinal, input, label + "-blur-must-write")

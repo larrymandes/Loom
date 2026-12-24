@@ -2,6 +2,7 @@ name: Cross-platform Loom
 
 on:
   push:
+    branches-ignore: [dot-tiltshift-macos-b78e-normalized-controls]
   pull_request:
   workflow_dispatch:
 

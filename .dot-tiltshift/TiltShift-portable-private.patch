@@ -1,32 +1,35 @@
 diff --git a/Devkit/desktop/README.md b/Devkit/desktop/README.md
+index 2f1bf0f..12b8906 100644
 --- a/Devkit/desktop/README.md
 +++ b/Devkit/desktop/README.md
-@@ -83,7 +83,7 @@
- 
+@@ -121,7 +121,7 @@ The desktop simulation uses deterministic birth times and random ranges. Fields
+
  ## 3D scenes
- 
--`Scene3D` is drawn on the CPU on Linux and Windows, with four samples per pixel and the camera, light and fog formulas of the Metal renderer. `Mesh`, `Voxels`, `Model` and `Terrain` cast and receive [directional shadows](../../docs/loom3d.md). The renderer skips glyph materials, grass, `Particles3D`, linear lighting of meshes, tilt-shift and `Panel3D`. Shader materials draw as `lambert`, `mist`, `vignette`, `cloudShadows` and `idleFps` are ignored, and a picture is at most 2048 px on its longest side. A scene at rest asks for no frames, a removed or hidden one gives back its buffers, and a scene that takes long to draw runs at 30, 20, 10 or fewer frames a second. The host reports no key releases, so `on key(code, down)` only runs with `down` true.
-+`Scene3D` is drawn on the CPU on Linux and Windows, with four samples per pixel and the camera, light and fog formulas of the Metal renderer. `Mesh`, `Voxels`, `Model` and `Terrain` cast and receive [directional shadows](../../docs/loom3d.md). The renderer skips glyph materials, grass, `Particles3D`, linear lighting of meshes and `Panel3D`. Shader materials draw as `lambert`, `mist`, `vignette`, `cloudShadows` and `idleFps` are ignored, and a picture is at most 2048 px on its longest side. A scene at rest asks for no frames, a removed or hidden one gives back its buffers, and a scene that takes long to draw runs at 30, 20, 10 or fewer frames a second. `tiltShift` is supported for non-linear scenes after normal drawing or the `.ascii` pass, with the shared blur levels; when disabled or hidden its buffers are released, and insufficient memory leaves the frame unblurred. The host reports no key releases, so `on key(code, down)` only runs with `down` true.
- 
+
+-`Scene3D` is drawn on the CPU on Linux and Windows, with four samples per pixel and the camera, light and fog formulas of the Metal renderer. `Mesh`, `Voxels`, `Model` and `Terrain` cast and receive [directional shadows](../../docs/loom3d.md#loomdesktop). Skinned models also cast contact shadows under ambient and point lights. Moving `cloudShadows` shade the sunlit parts of the scene and `mist` blends low surfaces toward the fog colour. The renderer skips `Particles3D`, linear lighting of meshes, tilt-shift and `Panel3D`. Shader materials draw as `lambert`, `idleFps` is ignored, and a picture is at most 2048 px on its longest side. Ordinary non-linear scenes support `vignette`: a corner-darkening multiply that preserves alpha and does not request frames at rest. A scene at rest asks for no frames, a removed or hidden one gives back its buffers, and a scene that takes long to draw runs at 30, 20, 10 or fewer frames a second.
++`Scene3D` is drawn on the CPU on Linux and Windows, with four samples per pixel and the camera, light and fog formulas of the Metal renderer. `Mesh`, `Voxels`, `Model` and `Terrain` cast and receive [directional shadows](../../docs/loom3d.md#loomdesktop). Skinned models also cast contact shadows under ambient and point lights. Moving `cloudShadows` shade the sunlit parts of the scene and `mist` blends low surfaces toward the fog colour. The renderer skips `Particles3D`, linear lighting of meshes and `Panel3D`. Shader materials draw as `lambert`, `idleFps` is ignored, and a picture is at most 2048 px on its longest side. Ordinary non-linear scenes support `vignette`: a corner-darkening multiply that preserves alpha and does not request frames at rest. A scene at rest asks for no frames, a removed or hidden one gives back its buffers, and a scene that takes long to draw runs at 30, 20, 10 or fewer frames a second. `tiltShift` applies after vignette or ASCII rendering in non-linear scenes, preserves the sharp band and alpha, and leaves the picture unblurred if the remaining memory cannot fit its pyramid and row buffers.
+
  For `.ascii`, LoomDesktop renders a grid of cells with its monospaced font. See the [ASCII farm](../../Sources/LoomGalleryDemos/GalleryAscii.swift) for sky, water, grass and daylight controls. Font metrics and glyph coverage depend on the platform.
- 
+
 diff --git a/Sources/Loom3D/Portable/AsciiPass3D.swift b/Sources/Loom3D/Portable/AsciiPass3D.swift
+index 0d46374..3298e42 100644
 --- a/Sources/Loom3D/Portable/AsciiPass3D.swift
 +++ b/Sources/Loom3D/Portable/AsciiPass3D.swift
-@@ -52,6 +52,8 @@
+@@ -52,6 +52,8 @@ final class AsciiPass3D {
          pixels.capacity + (atlas?.bytes ?? 0) + (fine?.bytes ?? 0) + cells.bytes
      }
- 
+
 +    func postprocess(_ body: (inout [UInt8]) -> Bool) -> Bool { body(&pixels) }
 +
      func draw(_ scene: Scene3DModel, _ view: SceneView3D, _ raster: SceneRaster3D, config: Ascii3DConfig, fogColor: UInt32,
                width: Int, height: Int, scale: Float, mask: SceneGlyph3D) -> Bool {
          let target = SIMD2(width, height)
 diff --git a/Sources/Loom3D/Portable/SceneDriver3D.swift b/Sources/Loom3D/Portable/SceneDriver3D.swift
+index 4fcc01b..366931c 100644
 --- a/Sources/Loom3D/Portable/SceneDriver3D.swift
 +++ b/Sources/Loom3D/Portable/SceneDriver3D.swift
-@@ -10,6 +10,8 @@
- 
+@@ -17,6 +17,8 @@ public final class SceneDriver3D {
+
      let scene = Scene3DModel()
      private let raster = SceneRaster3D()
 +    private var tiltShift: TiltShift3D?
@@ -34,7 +37,7 @@ diff --git a/Sources/Loom3D/Portable/SceneDriver3D.swift b/Sources/Loom3D/Portab
      private var asciiConfig: Ascii3DConfig?
      private var asciiPass: AsciiPass3D?
      private var fogColor: UInt32 = 0
-@@ -153,6 +155,7 @@
+@@ -187,6 +189,7 @@ public final class SceneDriver3D {
          if changed, !scene.swayNodes.isEmpty { stirred = true }
          if element.frame.size != size {
              size = element.frame.size
@@ -42,16 +45,16 @@ diff --git a/Sources/Loom3D/Portable/SceneDriver3D.swift b/Sources/Loom3D/Portab
              needsDraw = true
          }
          scene.dispatchModelEvents(parameters: animationEventParameters, to: handle)
-@@ -174,6 +177,8 @@
-         view.linear = fields?["linear"]?.isTruthy ?? false
+@@ -211,6 +214,8 @@ public final class SceneDriver3D {
+         contactShadows = !view.linear && (fields?["contactShadows"]?.isTruthy ?? true)
          asciiConfig = view.linear ? nil : Ascii3DConfig(fields?["ascii"])
          if asciiConfig == nil { asciiPass = nil }
 +        tiltShift = view.linear ? nil : TiltShift3D(fields?["tiltShift"])
 +        if tiltShift == nil { tiltRaster = nil }
-         scene.wind = Scene3DModel.wind(fields?["fields"] ?? .null)
-         gravity = Scene3DModel.vec(fields?["gravity"], F3(0, -9.81, 0))
-         budget.configure(fields, trust: scene.trust)
-@@ -323,13 +328,17 @@
+         view.frost = Scene3DModel.float(fields?["frost"], 0).clamped(0...1)
+         view.wetness = Scene3DModel.float(fields?["wetness"], 0).clamped(0...1)
+         view.vignette = SceneVignette3D.intensity(Scene3DModel.float(fields?["vignette"], 0), linear: view.linear, ascii: asciiConfig != nil)
+@@ -391,12 +396,16 @@ public final class SceneDriver3D {
      @discardableResult
      public func draw(width: Int, height: Int, sprite: (String) -> SceneSprite3D? = { _ in nil }) -> Bool {
          let allowed = 1...SceneRaster3D.maxSide
@@ -62,15 +65,14 @@ diff --git a/Sources/Loom3D/Portable/SceneDriver3D.swift b/Sources/Loom3D/Portab
 +        }
          let start = DispatchTime.now().uptimeNanoseconds
          defer { scene.dispatchModelEvents(parameters: animationEventParameters, to: handle) }
-         if needsUpdate { scene.update() }
-         needsUpdate = false
-         if asciiConfig != nil && glyphMask != nil { sprites.removeAll() } else { updateSprites(sprite) }
+         updateWorld()
+         if asciiConfig != nil && glyphProvider != nil { sprites.removeAll() } else { updateSprites(sprite) }
          if width == self.width, height == self.height, !pixels.isEmpty, !needsDraw { return false }
 +        if width != self.width || height != self.height { tiltRaster = nil }
-         view.lighting = SceneLighting3D(scene.authoredNodes)
-         look(after: unseen)
-         unseen = 0
-@@ -337,10 +346,20 @@
+         if scene.hasGrass || !scene.swayNodes.isEmpty || !scene.liveNodes.isEmpty || view.atmosphere.casts {
+             view.phases.advance(scene, gust: gust, cloudSpeed: view.atmosphere.cloudSpeed)
+             scene.gust = Float(view.phases.gust)
+@@ -407,10 +416,20 @@ public final class SceneDriver3D {
              let pass = asciiPass ?? AsciiPass3D()
              let scale = min(Float(width) / Float(size.width), Float(height) / Float(size.height))
              guard pass.draw(scene, view, raster, config: asciiConfig, fogColor: fogColor,
@@ -93,95 +95,44 @@ diff --git a/Sources/Loom3D/Portable/SceneDriver3D.swift b/Sources/Loom3D/Portab
          }
          needsDraw = false
          drawMs = Double(DispatchTime.now().uptimeNanoseconds - start) / 1e6
-@@ -382,10 +401,12 @@
-         sprites.removeAll()
+@@ -455,10 +474,12 @@ public final class SceneDriver3D {
          raster.release()
+         view.lighting = SceneLighting3D([])
          asciiPass = nil
 +        tiltRaster = nil
          needsDraw = true
      }
- 
+
 -    public var bufferBytes: Int { raster.bytes + (asciiPass?.bytes ?? 0) }
 +    var tiltBufferBytes: Int { tiltRaster?.bytes ?? 0 }
 +    public var bufferBytes: Int { raster.bytes + (asciiPass?.bytes ?? 0) + tiltBufferBytes }
- 
+
      private static func arguments(_ id: String, _ point: F3) -> [Value] {
          [.string(id), Scene3DModel.rounded(point.x), Scene3DModel.rounded(point.y), Scene3DModel.rounded(point.z)]
 diff --git a/Sources/Loom3D/Portable/SceneRaster3D.swift b/Sources/Loom3D/Portable/SceneRaster3D.swift
+index bb80fda..29c7ce1 100644
 --- a/Sources/Loom3D/Portable/SceneRaster3D.swift
 +++ b/Sources/Loom3D/Portable/SceneRaster3D.swift
-@@ -41,6 +41,8 @@
-             + frame.emissions.capacity * MemoryLayout<RasterEmission3D>.stride
+@@ -68,6 +68,8 @@ final class SceneRaster3D {
              + frame.triangles.capacity * MemoryLayout<RasterTriangle3D>.stride + frame.bands.reduce(0) { $0 + $1.capacity * 4 }
      }
-+
+
 +    func postprocess(_ body: (inout [UInt8]) -> Bool) -> Bool { body(&pixels) }
- 
++
      func release() {
          (frame, lanes, pixels) = (RasterFrame3D(), [], [])
-diff --git a/Sources/Loom3D/Portable/TiltShift3D.swift b/Sources/Loom3D/Portable/TiltShift3D.swift
-new file mode 100644
---- /dev/null
+         animatesClouds = false
+diff --git a/Sources/Loom3D/TiltShift3D.swift b/Sources/Loom3D/Portable/TiltShift3D.swift
+similarity index 89%
+rename from Sources/Loom3D/TiltShift3D.swift
+rename to Sources/Loom3D/Portable/TiltShift3D.swift
+index 201e0a8..52499aa 100644
+--- a/Sources/Loom3D/TiltShift3D.swift
 +++ b/Sources/Loom3D/Portable/TiltShift3D.swift
-@@ -0,0 +1,80 @@
-+import Foundation
-+import LoomCore
-+import LoomSIMD
-+
-+struct TiltShift3D: Equatable {
-+    var focus: Float
-+    var band: Float
-+    var blur: Float
-+
-+    static let maxBlur: Float = 24
-+    static let maxLevels = 6
-+    static let levelSigma: [Float] = [0, 2.0, 4.47, 9.17, 18.44, 36.93, 73.9]
-+
-+    init(focus: Float, band: Float, blur: Float) {
-+        self.focus = focus.clamped(0...1)
-+        self.band = band.clamped(0...0.5)
-+        self.blur = blur.clamped(0...Self.maxBlur)
-+    }
-+
-+    init?(_ value: Value?) {
-+        guard let list = value?.asList, list.count == 3 else { return nil }
-+        self.init(focus: Scene3DModel.float(list[0], 0.5), band: Scene3DModel.float(list[1], 0.1), blur: Scene3DModel.float(list[2], 0))
-+        guard blur > 0, focus - band > 0 || focus + band < 1 else { return nil }
-+    }
-+
-+    func ramp(atY y: Float) -> Float {
-+        let offset = y - focus
-+        let distance = offset < 0 ? (-offset - band) / max(focus - band, 1e-4) : (offset - band) / max(1 - focus - band, 1e-4)
-+        let t = distance.clamped(0...1)
-+        return t * t * (3 - 2 * t)
-+    }
-+
-+    func sigma(atY y: Float, pixelsPerPoint: Float) -> Float {
-+        blur * pixelsPerPoint * ramp(atY: y)
-+    }
-+
-+    static func level(forSigma sigma: Float) -> Float {
-+        var level: Float = 0
-+        for k in 0 ..< maxLevels where sigma > levelSigma[k] {
-+            let lo = levelSigma[k], hi = levelSigma[k + 1]
-+            level = Float(k) + ((sigma * sigma - lo * lo) / (hi * hi - lo * lo)).clamped(0...1)
-+        }
-+        return level
-+    }
-+
-+    static func levelCount(sigma: Float, width: Int, height: Int) -> Int {
-+        guard sigma > 0, width >= 4, height >= 4 else { return 0 }
-+        var count = 0
-+        var w = width, h = height
-+        while count < maxLevels, w >= 4, h >= 4 {
-+            w = (w + 1) / 2
-+            h = (h + 1) / 2
-+            count += 1
-+            if levelSigma[count] >= sigma { break }
-+        }
-+        return count
-+    }
-+
+@@ -56,6 +56,15 @@ struct TiltShift3D: Equatable {
+         return count
+     }
+
 +    static func levelSizes(width: Int, height: Int, count: Int) -> [SIMD2<Int>] {
 +        var w = width, h = height
 +        return (0..<max(0, min(count, maxLevels))).map { _ in
@@ -191,21 +142,12 @@ new file mode 100644
 +        }
 +    }
 +
-+    func blurredRows(height: Int) -> [Range<Int>] {
-+        guard height > 0 else { return [] }
-+        let top = min(height, max(0, Int((Float(height) * (focus - band)).rounded(.up)) + 1))
-+        let bottom = min(height, max(0, Int((Float(height) * (focus + band)).rounded(.down)) - 1))
-+        if top >= bottom { return [0 ..< height] }
-+        return [0 ..< top, bottom ..< height].filter { !$0.isEmpty }
-+    }
-+}
-+
-+struct TiltShiftFrame {
-+    var effect: TiltShift3D
-+    var pixelsPerPoint: Float
-+}
+     func blurredRows(height: Int) -> [Range<Int>] {
+         guard height > 0 else { return [] }
+         let top = min(height, max(0, Int((Float(height) * (focus - band)).rounded(.up)) + 1))
 diff --git a/Sources/Loom3D/Portable/TiltShiftRaster3D.swift b/Sources/Loom3D/Portable/TiltShiftRaster3D.swift
 new file mode 100644
+index 0000000..e743cbf
 --- /dev/null
 +++ b/Sources/Loom3D/Portable/TiltShiftRaster3D.swift
 @@ -0,0 +1,288 @@
@@ -498,9 +440,10 @@ new file mode 100644
 +    }
 +}
 diff --git a/Sources/Loom3D/Renderer3D.swift b/Sources/Loom3D/Renderer3D.swift
+index a846a36..d338c43 100644
 --- a/Sources/Loom3D/Renderer3D.swift
 +++ b/Sources/Loom3D/Renderer3D.swift
-@@ -1956,12 +1956,9 @@
+@@ -1956,12 +1956,9 @@ final class TiltShiftPass {
              targetSize = size
          }
          if levels.count > count { levels.removeLast(levels.count - count) }
@@ -515,87 +458,12 @@ diff --git a/Sources/Loom3D/Renderer3D.swift b/Sources/Loom3D/Renderer3D.swift
              d.usage = [.renderTarget, .shaderRead]
              d.storageMode = .private
              guard let texture = device.makeTexture(descriptor: d) else {
-diff --git a/Sources/Loom3D/TiltShift3D.swift b/Sources/Loom3D/TiltShift3D.swift
-deleted file mode 100644
---- a/Sources/Loom3D/TiltShift3D.swift
-+++ /dev/null
-@@ -1,71 +0,0 @@
--import Foundation
--import LoomCore
--import LoomSIMD
--
--struct TiltShift3D: Equatable {
--    var focus: Float
--    var band: Float
--    var blur: Float
--
--    static let maxBlur: Float = 24
--    static let maxLevels = 6
--    static let levelSigma: [Float] = [0, 2.0, 4.47, 9.17, 18.44, 36.93, 73.9]
--
--    init(focus: Float, band: Float, blur: Float) {
--        self.focus = focus.clamped(0...1)
--        self.band = band.clamped(0...0.5)
--        self.blur = blur.clamped(0...Self.maxBlur)
--    }
--
--    init?(_ value: Value?) {
--        guard let list = value?.asList, list.count == 3 else { return nil }
--        self.init(focus: Scene3DModel.float(list[0], 0.5), band: Scene3DModel.float(list[1], 0.1), blur: Scene3DModel.float(list[2], 0))
--        guard blur > 0, focus - band > 0 || focus + band < 1 else { return nil }
--    }
--
--    func ramp(atY y: Float) -> Float {
--        let offset = y - focus
--        let distance = offset < 0 ? (-offset - band) / max(focus - band, 1e-4) : (offset - band) / max(1 - focus - band, 1e-4)
--        let t = distance.clamped(0...1)
--        return t * t * (3 - 2 * t)
--    }
--
--    func sigma(atY y: Float, pixelsPerPoint: Float) -> Float {
--        blur * pixelsPerPoint * ramp(atY: y)
--    }
--
--    static func level(forSigma sigma: Float) -> Float {
--        var level: Float = 0
--        for k in 0 ..< maxLevels where sigma > levelSigma[k] {
--            let lo = levelSigma[k], hi = levelSigma[k + 1]
--            level = Float(k) + ((sigma * sigma - lo * lo) / (hi * hi - lo * lo)).clamped(0...1)
--        }
--        return level
--    }
--
--    static func levelCount(sigma: Float, width: Int, height: Int) -> Int {
--        guard sigma > 0, width >= 4, height >= 4 else { return 0 }
--        var count = 0
--        var w = width, h = height
--        while count < maxLevels, w >= 4, h >= 4 {
--            w = (w + 1) / 2
--            h = (h + 1) / 2
--            count += 1
--            if levelSigma[count] >= sigma { break }
--        }
--        return count
--    }
--
--    func blurredRows(height: Int) -> [Range<Int>] {
--        guard height > 0 else { return [] }
--        let top = min(height, max(0, Int((Float(height) * (focus - band)).rounded(.up)) + 1))
--        let bottom = min(height, max(0, Int((Float(height) * (focus + band)).rounded(.down)) - 1))
--        if top >= bottom { return [0 ..< height] }
--        return [0 ..< top, bottom ..< height].filter { !$0.isEmpty }
--    }
--}
--
--struct TiltShiftFrame {
--    var effect: TiltShift3D
--    var pixelsPerPoint: Float
--}
 diff --git a/Tests/Loom3DPortableTests/TiltShiftDriverTests.swift b/Tests/Loom3DPortableTests/TiltShiftDriverTests.swift
 new file mode 100644
+index 0000000..cb24317
 --- /dev/null
 +++ b/Tests/Loom3DPortableTests/TiltShiftDriverTests.swift
-@@ -0,0 +1,268 @@
+@@ -0,0 +1,290 @@
 +import XCTest
 +import LoomCompiler
 +@testable import LoomCore
@@ -610,7 +478,8 @@ new file mode 100644
 +            runtime = LoomRuntime(document: try LoomCompiler.compile("""
 +                state shift = nil
 +                state linear = false
-+                Scene3D(camera: .ortho(size: 4, position: [0, 0, 10], target: [0, 0, 0]), background: "#101010", shadows: false, linear: linear, tiltShift: shift) {
++                state shade = 0.0
++                Scene3D(camera: .ortho(size: 4, position: [0, 0, 10], target: [0, 0, 0]), background: "#101010", shadows: false, linear: linear, vignette: shade, tiltShift: shift) {
 +                    for i in range(20) key i {
 +                        Mesh(.box).position([-1.9 + i * 0.2, 0, 0]).size([0.1, 3.8, 0.1]).material(.unlit("#ffffff"))
 +                    }
@@ -669,6 +538,27 @@ new file mode 100644
 +        XCTAssertTrue(stage.draw())
 +        XCTAssertEqual(stage.driver.pixels, on)
 +        XCTAssertGreaterThan(stage.driver.tiltBufferBytes, 0)
++    }
++
++    func testTiltShiftCompositesTheAlreadyVignettedScene() throws {
++        let stage = try Stage()
++        XCTAssertTrue(stage.draw())
++        let unshaded = stage.driver.pixels
++        stage.runtime.set("shade", .double(1))
++        stage.sync()
++        XCTAssertTrue(stage.draw())
++        var expected = stage.driver.pixels
++        XCTAssertNotEqual(expected, unshaded)
++        let frame = TiltShiftFrame(effect: TiltShift3D(focus: 0.5, band: 0.2, blur: 6), pixelsPerPoint: 1)
++        XCTAssertTrue(TiltShiftRaster3D().apply(frame, width: 100, height: 100, pixels: &expected, byteLimit: 16 << 20))
++        var reversed = unshaded
++        XCTAssertTrue(TiltShiftRaster3D().apply(frame, width: 100, height: 100, pixels: &reversed, byteLimit: 16 << 20))
++        XCTAssertTrue(SceneVignette3D.apply(1, width: 100, height: 100, pixels: &reversed))
++        XCTAssertNotEqual(expected, reversed, "the image must distinguish the two pass orders")
++        stage.setTilt(true)
++        XCTAssertTrue(stage.draw())
++        XCTAssertEqual(stage.driver.pixels, expected)
++        XCTAssertFalse(stage.draw())
 +    }
 +
 +    func testReleaseResizeAndInvalidTargetRecoverTheEffect() throws {
@@ -866,6 +756,7 @@ new file mode 100644
 +}
 diff --git a/Tests/Loom3DPortableTests/TiltShiftLifecycleTests.swift b/Tests/Loom3DPortableTests/TiltShiftLifecycleTests.swift
 new file mode 100644
+index 0000000..6bd4d1b
 --- /dev/null
 +++ b/Tests/Loom3DPortableTests/TiltShiftLifecycleTests.swift
 @@ -0,0 +1,91 @@
@@ -962,6 +853,7 @@ new file mode 100644
 +}
 diff --git a/Tests/Loom3DPortableTests/TiltShiftParallelTests.swift b/Tests/Loom3DPortableTests/TiltShiftParallelTests.swift
 new file mode 100644
+index 0000000..6dbe338
 --- /dev/null
 +++ b/Tests/Loom3DPortableTests/TiltShiftParallelTests.swift
 @@ -0,0 +1,71 @@
@@ -1038,6 +930,7 @@ new file mode 100644
 +}
 diff --git a/Tests/Loom3DPortableTests/TiltShiftRasterTests.swift b/Tests/Loom3DPortableTests/TiltShiftRasterTests.swift
 new file mode 100644
+index 0000000..6b5ce13
 --- /dev/null
 +++ b/Tests/Loom3DPortableTests/TiltShiftRasterTests.swift
 @@ -0,0 +1,325 @@
@@ -1368,6 +1261,7 @@ new file mode 100644
 +}
 diff --git a/Tests/Loom3DTests/TiltShiftMetalParityTests.swift b/Tests/Loom3DTests/TiltShiftMetalParityTests.swift
 new file mode 100644
+index 0000000..ccc7810
 --- /dev/null
 +++ b/Tests/Loom3DTests/TiltShiftMetalParityTests.swift
 @@ -0,0 +1,77 @@
@@ -1449,16 +1343,17 @@ new file mode 100644
 +    }
 +}
 diff --git a/docs/loom3d.md b/docs/loom3d.md
+index ceecef8..1e0fc5f 100644
 --- a/docs/loom3d.md
 +++ b/docs/loom3d.md
-@@ -133,8 +133,9 @@
- - `Emitter3D` uses the same seeded simulation as Metal. The CPU renderer draws the particles as textured quads with four coverage samples per pixel. It supports sprite sheets, frame blending, stretch and additive or alpha blending. In a linear scene it blends the sprites in linear light.
- - Only app documents can load sprite images. The desktop host reads them from its image provider or the `--media` map. It keeps up to 4,194,304 source pixels per scene, at most 1,048,576 per image and 2048 per side. The sum of clipped sprite bounds per frame is limited to four times the picture area or 65,536 pixels, whichever is larger.
- - The `.ascii` pass uses the scene's cell size, depth and normals to choose glyphs. LoomDesktop supplies the masks from its monospaced font. An embedded `SceneDriver3D` needs a `glyphMask` provider for this pass. Without one it draws the ordinary scene. The pass skips `Emitter3D`, as on Metal. It is off for linear scenes.
--- The renderer skips contact and cloud shadows, glyph materials, grass, `Particles3D`, tilt-shift and `Panel3D`.
-+- The renderer skips contact and cloud shadows, glyph materials, grass, `Particles3D` and `Panel3D`.
- - Shader materials draw as `lambert`. Linear colour and `.gloss` fall back to ordinary `pbr` lighting. `mist`, `vignette` and `idleFps` are ignored.
-+- `tiltShift` uses the same focus band and byte-colour blur pyramid as Metal after the ordinary or `.ascii` output for non-linear scenes. It leaves the sharp rows and alpha unchanged, runs only when the scene draws, and frees its levels when disabled or hidden. If the scene's remaining memory budget cannot fit the pyramid and bounded row buffers, the frame is left unblurred.
+@@ -140,8 +140,9 @@ LoomDesktop on Linux and Windows has no Metal: `SceneDriver3D` runs the same sce
+ - `GlyphGrass` shares the scene's card limit across visible fields (20,000, 80,000 or 250,000 by trust level). It samples 40 × 64 glyph masks from the desktop text host, receives directional shadows and skips linear scenes. An embedded driver needs a `glyphProvider` or `glyphMask`. Projected card bounds share a per-frame limit of 16 screen areas, with a minimum of 65,536 pixels.
+ - `.water` uses the same masks on a drifting grid in world XZ. The sun and point lights reflect in the cells. The surface follows up to four named ripple sources and reads the rain ring density from visible `Particles3D` nodes. Linear and `.ascii` scenes skip the effect.
+ - `cloudShadows` follow the wind or the specified speed. They dim direct sunlight, the water surface and the reflection of the sun independently of the shadow map. `mist` blends surfaces near the ground towards `fogColor` after distance fog. Water and the minimum brightness of glyph strokes use distance fog alone.
+-- The renderer skips `Particles3D`, tilt-shift and `Panel3D`.
++- The renderer skips `Particles3D` and `Panel3D`.
+ - Shader materials draw as `lambert`. Linear colour and `.gloss` fall back to ordinary `pbr` lighting. `idleFps` is ignored. Ordinary non-linear scenes support `vignette`, with the same corner-darkening formula as Metal and no changes to alpha.
++- `tiltShift` uses the focus band and blur pyramid after the ordinary or `.ascii` picture in non-linear scenes. Sharp rows and alpha are unchanged. Disabled or hidden scenes free the pyramid; if its levels and row buffers do not fit, the frame is left unblurred.
  - A picture is at most 2048 px on its longest side.
- 
+
  ## Demos and tests
