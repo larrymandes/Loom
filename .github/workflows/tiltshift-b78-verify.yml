@@ -1,0 +1,201 @@
+name: Verify TiltShift after the merged ASCII renderer
+on:
+  push:
+    branches: [dot-tiltshift-b78-verify]
+    paths:
+      - '.github/workflows/tiltshift-b78-verify.yml'
+      - '.dot-tiltshift/TiltShift-current-private.patch'
+concurrency:
+  group: tiltshift-b78-verify-${{ github.ref }}
+  cancel-in-progress: false
+permissions:
+  contents: read
+jobs:
+  portable:
+    name: Actual portable TiltShift, physics, emitter and ASCII on ${{ matrix.os }}
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 80
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-24.04, windows-latest]
+    env:
+      OFFICIAL_BASE: b78e099ccb7c093429f2f2ad979122c6f8b8d26b
+      OVERLAY_SHA: debca0cf59bcc78d5cc0acb8e3a1cecb068bc8e6238d29822b49234950f4b5c8
+      KERNEL_SHA: ee179f6810384bd9e75ca96e9d8be70aaceb8cd268e89edb6cf85d66dd155b44
+      MANIFEST_BLOB: 1b24120b9e9a4c4460e79219f1aac536dcb8684a
+      LOOM_PORTABLE: '1'
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+        with:
+          ref: ${{ github.sha }}
+          path: overlay
+          persist-credentials: false
+      - name: Verify published overlay and fetch exact official base without credentials
+        shell: bash
+        run: |
+          set -euo pipefail
+          test "$GITHUB_REF" = refs/heads/dot-tiltshift-b78-verify
+          test "$(git -C overlay rev-parse HEAD)" = "$GITHUB_SHA"
+          [[ "$OFFICIAL_BASE" =~ ^[0-9a-f]{40}$ ]]
+          [[ "$OVERLAY_SHA" =~ ^[0-9a-f]{64}$ ]]
+          root=$(pwd -P)
+          hash256() { if command -v sha256sum >/dev/null 2>&1; then sha256sum "$1"; else shasum -a 256 "$1"; fi; }
+          : > "$root/empty-gitconfig"
+          overlay="$root/reviewed.patch"
+          git -C overlay cat-file blob "$GITHUB_SHA:.dot-tiltshift/TiltShift-current-private.patch" > "$overlay"
+          test "$(hash256 "$overlay" | cut -d' ' -f1)" = "$OVERLAY_SHA"
+          mkdir upstream
+          git -C upstream init
+          git -C upstream config core.autocrlf false
+          git -C upstream config core.eol lf
+          env -u GITHUB_TOKEN -u GH_TOKEN GIT_TERMINAL_PROMPT=0 GIT_CONFIG_NOSYSTEM=1 GIT_CONFIG_GLOBAL="$root/empty-gitconfig" git -C upstream -c credential.helper= -c credential.interactive=never -c http.extraHeader= fetch --no-tags --depth=1 https://github.com/TelegramMessenger/Loom.git "$OFFICIAL_BASE"
+          git -C upstream checkout --detach FETCH_HEAD
+          test "$(git -C upstream rev-parse HEAD)" = "$OFFICIAL_BASE"
+          git -C upstream diff --exit-code
+          git -C upstream apply --check --whitespace=error-all "$overlay"
+          bash upstream/scripts/unsafe-diff.sh - < "$overlay"
+          git -C upstream apply --whitespace=error-all "$overlay"
+          git -C upstream diff --check
+          cat > "$root/candidate.sha256" <<'HASHES'
+          ba9dc0d454b1a9be4d3905fbe0392ab08e2266ff2411de8762ea612c3724b9d1  Devkit/desktop/README.md
+          533e5822b1bcaeb69e47ec7e1653a0d2dc61c57610f9fc41f188918b8377d995  Sources/Loom3D/Portable/AsciiPass3D.swift
+          7a2cbbcb809841c2e7b0d889da38d27f3cb9a53cd8040c0fc1b14d0535796653  Sources/Loom3D/Portable/SceneDriver3D.swift
+          e0abf93dcf13a1d9e260a40399d386552b0237bee7c07f42db0d6c3eb86de725  Sources/Loom3D/Portable/SceneRaster3D.swift
+          2e00372bfe782a8583a43425156ce5a205d754da4c8b2b710df9c9aecc4b63df  Sources/Loom3D/Portable/TiltShift3D.swift
+          ee179f6810384bd9e75ca96e9d8be70aaceb8cd268e89edb6cf85d66dd155b44  Sources/Loom3D/Portable/TiltShiftRaster3D.swift
+          e1ce368b780be2fad0b3f76abc7711c36d37fd3017c02c7d6e6ca1967b178219  Sources/Loom3D/Renderer3D.swift
+          fb8d263a6f93a8d0b2d3aca3e6a4da3e2821bb628a1da6691d06b60bda0b741e  Tests/Loom3DPortableTests/TiltShiftDriverTests.swift
+          8581de887bae5f534b7d85112223cfb643e5de54588208ae8c8108d7abd5b835  Tests/Loom3DPortableTests/TiltShiftLifecycleTests.swift
+          6d4615f3320b0cfddcbc886f9268474a75419defb9074caf90439fe1711cba94  Tests/Loom3DPortableTests/TiltShiftParallelTests.swift
+          28d80c5afa9a9c65896209bf0f898661468645103cea79607bb0beb9a433469b  Tests/Loom3DPortableTests/TiltShiftRasterTests.swift
+          d31bc7d9c000112476a1b4e010c7ed2153edb9cf6623acfece57980cb6447004  Tests/Loom3DTests/TiltShiftMetalParityTests.swift
+          af8f255d85856b0ed372566f64d0bd0d2ff4051ec3297dad9e5c7a01f5729b6b  docs/loom3d.md
+          HASHES
+          (cd upstream; sha256sum -c "$root/candidate.sha256")
+          test ! -e upstream/Sources/Loom3D/TiltShift3D.swift
+          cat > "$root/owner.blobs" <<'OWNERS'
+          da71feb43329b8209e0ef7a124574bf720bed1cb Tests/Loom3DPortableTests/SceneDriver3DTests.swift
+          8cbceb477077cdf6e26aae57c27a71e351280fbb Tests/Loom3DPortableTests/SceneDriverEmitterTests.swift
+          12b1e6f1d01e5ca543b003e680a89bd375204959 Tests/Loom3DPortableTests/Emitter3DTests.swift
+          fcb5462d6dab6b268afa0046cce17fcf9468b5b3 Tests/Loom3DPortableTests/SceneSprite3DTests.swift
+          5dccb3ea9e9fb3f7e93744db8ef058ff6955ef43 Tests/Loom3DPortableTests/ScenePhysics3DTests.swift
+          b1bd2d40fc709c2aa6890718acc9c5a4cb2629f1 Tests/Loom3DPortableTests/SceneDriverModelTests.swift
+          b636c89f49a540c2ec36276b8f939344592318a3 Tests/Loom3DPortableTests/SceneDriverAsciiTests.swift
+          12dc6b388acab393b848932a0bec4bc23a4231c7 Tests/Loom3DPortableTests/AsciiBuffer3DTests.swift
+          cc023d49f6c36a5a71a868559f7167c562e51c21 Tests/Loom3DPortableTests/AsciiCells3DTests.swift
+          a1e4ce7b20796a07d817b12ca101581f0ad4f877 Tests/Loom3DPortableTests/AsciiConfig3DTests.swift
+          OWNERS
+          while read -r blob file; do test "$(git -C upstream hash-object "$file")" = "$blob"; done < "$root/owner.blobs"
+          test "$(hash256 upstream/Sources/Loom3D/Portable/TiltShiftRaster3D.swift | cut -d' ' -f1)" = "$KERNEL_SHA"
+          test "$(git -C upstream hash-object Package.swift)" = "$MANIFEST_BLOB"
+          git -C upstream status --short
+          printf 'Official base %s\nOverlay commit %s\nPatch SHA256 %s\nKernel SHA256 %s\n' "$OFFICIAL_BASE" "$GITHUB_SHA" "$OVERLAY_SHA" "$KERNEL_SHA"
+      - name: Import official Swift signing keys
+        if: runner.os == 'Linux'
+        shell: bash
+        run: curl --fail --silent --show-error --location --compressed https://www.swift.org/keys/all-keys.asc | gpg --batch --import -
+      - uses: swift-actions/setup-swift@364295d9c23900ce04d4e5cc708387921b4e50f9
+        if: runner.os == 'Linux'
+        with:
+          swift-version: '6.2.3'
+      - uses: compnerd/gha-setup-swift@57fe462cd3c7b05ae8fcff79b00719312e305257
+        if: runner.os == 'Windows'
+        with:
+          swift-version: swift-6.2.3-release
+          swift-build: 6.2.3-RELEASE
+      - name: Test actual portable 3D targets with bounded build concurrency
+        shell: bash
+        working-directory: upstream
+        run: |
+          set -euo pipefail
+          root=$(cd .. && pwd -P)
+          logs="$root/tilt-b78-portable"
+          mkdir "$logs"
+          swift --version | tee "$logs/swift-version.log"
+          grep -E 'Swift version 6\.2\.3([ .(-]|$)' "$logs/swift-version.log"
+          if [[ "$RUNNER_OS" == Windows ]]; then
+            grep -E '^Target: x86_64-unknown-windows-msvc' "$logs/swift-version.log"
+            python=python
+          else
+            grep -E '^Target: x86_64-unknown-linux-gnu' "$logs/swift-version.log"
+            python=python3
+          fi
+          test "$(git hash-object Package.swift)" = "$MANIFEST_BLOB"
+          git status --porcelain --untracked-files=all > "$logs/overlay-before.status"
+          git diff --binary > "$root/overlay-before.diff"
+          cp Package.swift "$root/official-manifest.swift"
+          restore_manifest() {
+            cp "$root/official-manifest.swift" Package.swift
+            test "$(git hash-object Package.swift)" = "$MANIFEST_BLOB"
+            git status --porcelain --untracked-files=all > "$logs/overlay-after.status"
+            cmp "$logs/overlay-before.status" "$logs/overlay-after.status"
+            git diff --binary > "$root/overlay-after.diff"
+            cmp "$root/overlay-before.diff" "$root/overlay-after.diff"
+            sha256sum -c "$root/candidate.sha256"
+            test ! -e Sources/Loom3D/TiltShift3D.swift
+            while read -r blob file; do test "$(git hash-object "$file")" = "$blob"; done < "$root/owner.blobs"
+          }
+          trap restore_manifest EXIT
+          swift package dump-package > "$logs/portable-manifest-before.json"
+          cat >> Package.swift <<'SWIFT'
+
+          package.targets.removeAll { $0.type == .test && !["Loom3DPortableTests", "Loom3DPhysicsTests"].contains($0.name) }
+          SWIFT
+          swift package dump-package > "$logs/portable-manifest-focused.json"
+          "$python" - "$logs" <<'PY'
+          import json, pathlib, sys
+          logs = pathlib.Path(sys.argv[1])
+          before = json.loads((logs / "portable-manifest-before.json").read_text())
+          after = json.loads((logs / "portable-manifest-focused.json").read_text())
+          keep = {"Loom3DPortableTests", "Loom3DPhysicsTests"}
+          assert {t["name"] for t in after["targets"] if t["type"] == "test"} == keep
+          assert keep.issubset({t["name"] for t in before["targets"] if t["type"] == "test"})
+          expected = dict(before)
+          expected["targets"] = [t for t in before["targets"] if t["type"] != "test" or t["name"] in keep]
+          assert after == expected, "Only unrelated test targets may be removed; all product targets/dependencies must match"
+          print("Diagnostic only: unchanged portable product graph, Loom3DPortableTests and Loom3DPhysicsTests; unrelated root tests not built/run")
+          PY
+          printf 'Official manifest blob %s\nMerged ASCII owner base b78e099; keep all owner tests unchanged. Prior Ubuntu0df was 260/260; Windows4829 focused was 239/239. Two actual Windows0df attempts stopped before Loom3D with generic fatalError.\n' "$MANIFEST_BLOB" | tee "$logs/focus-scope.log"
+          set +e
+          if [[ "$RUNNER_OS" == Windows ]]; then
+            MSYS2_ARG_CONV_EXCL=/STACK: swift test --jobs 2 -v --test-product LoomPackageTests -Xlinker /STACK:8388608 --filter 'Loom3DPortableTests|Loom3DPhysicsTests' > "$logs/tilt-portable.log" 2>&1
+          else
+            swift test --jobs 4 -v --test-product LoomPackageTests --filter 'Loom3DPortableTests|Loom3DPhysicsTests' > "$logs/tilt-portable.log" 2>&1
+          fi
+          rc=$?
+          set -e
+          if [[ $rc -ne 0 ]]; then
+            grep -Ei 'error:|failed|fatal|terminated|exit code|stack dump' "$logs/tilt-portable.log" | tail -n 100 || true
+            tail -n 80 "$logs/tilt-portable.log"
+            exit "$rc"
+          fi
+          grep -E 'Test Suite .*passed|Executed .* test|Complete image comparison' "$logs/tilt-portable.log"
+          for test_name in \
+            testAsciiFinalGlyphImageIsBlurredAndSharpRowsRemainUntouched \
+            testActualRetainedCapacityWithoutScratchRejectsAtomically \
+            testPausedEmitterChangesAreDrawnBeforeTiltShiftAndLinearSkipsThePass \
+            testSceneTiltShiftBlursEdgesWithoutChangingBandAlphaOrRest \
+            testReleaseResizeAndInvalidTargetRecoverTheEffect \
+            testTiltShiftConfigurationAndSharedPyramidSizes \
+            testReusedPyramidAcrossResizeAndAnimationMatchesFresh \
+            testInvalidRequestsAndInsufficientScratchFailAtomically \
+            testParallelMatchesConstrainedSerialWithPartialBandsAndOddExtents \
+            testDirectShaderOracleOddEvenOneAndMultipleLevels \
+            testClampToEdgeAndAsymmetricFocus \
+            testFourByFourCornerImpulseHasExactUNORMGolden \
+            testConstantColorAndVaryingAlphaStayExactlyUnchanged \
+            testInvalidMutatedFrameReleasesAndLeavesInputUntouched \
+            testPersistentPyramidChangingLevelCountNeverUsesStalePixels \
+            testNoEffectTinyTargetsAndBudgetDoNotModifyInput; do
+            grep -E "Test Case .*${test_name}.*passed" "$logs/tilt-portable.log"
+          done
+          for suite in ScenePhysics3DTests SceneDriverEmitterTests Emitter3DTests SceneSprite3DTests SceneDriver3DTests SceneDriverModelTests SceneDriverAsciiTests AsciiBuffer3DTests AsciiCells3DTests AsciiConfig3DTests; do
+            grep -E "Test Suite .*'(${suite})' passed" "$logs/tilt-portable.log"
+          done
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        if: always()
+        with:
+          name: tilt-b78-portable-${{ matrix.os }}
+          path: tilt-b78-portable/
+          if-no-files-found: warn
