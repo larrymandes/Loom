@@ -1,0 +1,661 @@
+diff --git a/Devkit/desktop/README.md b/Devkit/desktop/README.md
+--- a/Devkit/desktop/README.md
++++ b/Devkit/desktop/README.md
+@@ -16,7 +16,7 @@
+ 
+ Video needs `ffmpeg` with libvpx beside the program or on PATH. The Windows package has it. Linux needs a Vulkan driver, Wayland or X11, fontconfig, libxkbcommon and the ALSA library (libasound).
+ 
+-On Linux and Windows `.sound`, `.audio` and `audio.*` play through the default output device, with the built-in sounds only. On Windows they move along when another device becomes the default. A device that stops is opened again, and the sounds go on where they were. Sound pauses while another screen is shown. Without a device the screen runs silently and tries again, at first after a second and later every eight seconds. `--shot` and `--bench` make no sound. On macOS LoomDesktop has no sound yet.
++On Linux and Windows `.sound`, `.audio` and `audio.*` play through the default output device, with the built-in sounds only. The nodes of `Scene3D` are heard at their world positions; the first scene supplies the camera and pause state, or `.audio(listener:)` supplies the listener position. Like the picture, a scene outside the visible area keeps its last simulated pose. The position index is built only for audio lookups and has at most one entry per authored node; it stays with the scene when its picture buffers are released. On Windows they move along when another device becomes the default. A device that stops is opened again, and the sounds go on where they were. Sound pauses while another screen is shown. Without a device the screen runs silently and tries again, at first after a second and later every eight seconds. `--shot` and `--bench` make no sound. On macOS LoomDesktop has no sound yet.
+ 
+ ## Modals and popovers
+ 
+diff --git a/Devkit/desktop/Sources/LoomDesktop/DocumentAudio.swift b/Devkit/desktop/Sources/LoomDesktop/DocumentAudio.swift
+--- a/Devkit/desktop/Sources/LoomDesktop/DocumentAudio.swift
++++ b/Devkit/desktop/Sources/LoomDesktop/DocumentAudio.swift
+@@ -8,7 +8,7 @@
+ extension Screen: LoomAudioHost {
+     var bounds: CGRect { CGRect(origin: .zero, size: size) }
+     var sounds: LoomAudioAssetSource? { nil }
+-    var spatialAudioSources: [LoomSpatialAudioSource] { [] }
++    var spatialAudioSources: [LoomSpatialAudioSource] { scenes?.spatialAudioSources ?? [] }
+     var audioPlugin: LoomAudioPlugin? { sound }
+ 
+     var loomIsVisible: Bool {
+diff --git a/Devkit/desktop/Sources/LoomDesktop/Scenes.swift b/Devkit/desktop/Sources/LoomDesktop/Scenes.swift
+--- a/Devkit/desktop/Sources/LoomDesktop/Scenes.swift
++++ b/Devkit/desktop/Sources/LoomDesktop/Scenes.swift
+@@ -4,8 +4,9 @@
+ import Loom2D
+ import Loom3D
+ import LoomCore
+-
+-final class Scenes {
++import LoomUI
++
++final class Scenes: LoomSpatialAudioSource {
+     private final class Shown {
+         private struct Sprite {
+             let file: UInt32?
+@@ -112,6 +113,24 @@
+     var bufferBytes: Int { shown.reduce(0) { $0 + $1.driver.bufferBytes } }
+     var images: Int { shown.count { $0.image != nil } }
+     var isRunning: Bool { shown.contains { $0.cancelFrames != nil } }
++    var spatialAudioSources: [LoomSpatialAudioSource] { shown.isEmpty ? [] : [self] }
++    var spatialIs3D: Bool { true }
++    var spatialPaused: Bool { shown.first?.driver.spatialPaused ?? false }
++
++    func spatialContains(_ element: Element) -> Bool {
++        shown.contains { $0.driver.spatialContains(element) }
++    }
++
++    func spatialPosition(of element: Element) -> SIMD3<Float>? {
++        for scene in shown {
++            if let position = scene.driver.spatialPosition(of: element) { return position }
++        }
++        return nil
++    }
++
++    func spatialListener() -> LoomAudioListener? {
++        shown.first?.driver.spatialListener()
++    }
+ 
+     func picture(_ index: Int) -> (width: Int, height: Int, pixels: [UInt8])? {
+         shown.indices.contains(index) ? (shown[index].driver.width, shown[index].driver.height, shown[index].driver.pixels) : nil
+diff --git a/Devkit/desktop/Tests/LoomDesktopTests/SceneSpatialAudioTests.swift b/Devkit/desktop/Tests/LoomDesktopTests/SceneSpatialAudioTests.swift
+new file mode 100644
+--- /dev/null
++++ b/Devkit/desktop/Tests/LoomDesktopTests/SceneSpatialAudioTests.swift
+@@ -0,0 +1,229 @@
++#if os(Linux) || os(Windows)
++@testable import LoomDesktop
++import LoomAudio
++import LoomCompiler
++import XCTest
++
++final class SceneSpatialAudioTests: XCTestCase {
++    private final class Device: LoomAudioDevice {
++        weak var mixer: LoomAudioMixer?
++        var isRendering = false
++
++        func start() -> Bool { isRendering = true; return true }
++        func pause() { isRendering = false }
++    }
++
++    private let size = CGSize(width: 200, height: 100)
++    private let device = Device()
++
++    override func setUp() {
++        LoomAudio.install()
++        LoomAudioMixer.makeDevice = { [device] mixer in
++            device.mixer = mixer
++            return device
++        }
++        LoomAudioEngine.shared = LoomAudioEngine(offline: false)
++    }
++
++    override func tearDown() {
++        Desktop.screen = nil
++        LoomAudioMixer.makeDevice = nil
++    }
++
++    private func show(_ body: String) throws -> Screen {
++        let screen = try Screen(document: LoomCompiler.compile(body), title: "", size: size, state: [:])
++        Desktop.screen = screen
++        screen.clock.uptime = { 0 }
++        screen.frame(size, scale: 1, time: 0)
++        return screen
++    }
++
++    private func stereo(_ screen: Screen, _ left: Float, _ right: Float, file: StaticString = #filePath, line: UInt = #line) throws {
++        try XCTUnwrap(screen.sound).session.update()
++        let mixer = try XCTUnwrap(device.mixer)
++        var block = [Float](repeating: 0, count: 960)
++        for _ in 0..<4 { mixer.render(into: &block) }
++        XCTAssertEqual(block[958], left, accuracy: 1e-4, file: file, line: line)
++        XCTAssertEqual(block[959], right, accuracy: 1e-4, file: file, line: line)
++    }
++
++    func testSceneSoundUsesRealCameraAndNodePlacement() throws {
++        let name = "test-spatial-loop"
++        LoomAudio.register(name: name, clip: .mono(name: name, samples: [Float](repeating: 0.25, count: 4096)))
++        defer { LoomAudio.unregister(name: name) }
++        let screen = try show("""
++        state x = 1.0
++        state z = 0.0
++        state fx = 0.0
++        state fy = 0.0
++        state fz = -1.0
++        state ear = 2.0
++        state heard = ""
++        state frozen = false
++        Scene3D(camera: .ortho(size: 4, position: [0, 0, 0], target: [fx, fy, fz]), paused: frozen, shadows: false) {
++            Mesh(.box).position([x, 0, z]).id("horn").sound("test-spatial-loop", loop: true, fade: 0)
++            Mesh(.box).position([ear, 0, 0]).id("ear")
++        }.frame(width: 200, height: 100).audio(listener: heard, range: 60, rolloff: 1)
++        """)
++        let session = try XCTUnwrap(screen.sound).session
++        XCTAssertEqual(session.activeVoices, 1)
++        let plays = session.stats.plays
++        var time: Double = 0
++        func render() { time += 0.1; screen.frame(size, scale: 1, time: time) }
++        func set(_ entries: (String, Double)...) {
++            screen.change(0) { runtime in
++                for (key, value) in entries { runtime.set(key, .double(value)) }
++            }
++            render()
++        }
++        try stereo(screen, 0, 0.25)
++        set(("fz", 1))
++        try stereo(screen, 0.25, 0)
++        set(("x", -1))
++        try stereo(screen, 0, 0.25)
++        set(("fx", 1), ("fz", 0), ("x", 0), ("z", 1))
++        try stereo(screen, 0, 0.25)
++        set(("fx", -1))
++        try stereo(screen, 0.25, 0)
++        set(("fx", 0), ("fy", 1), ("x", 1), ("z", 0))
++        try stereo(screen, 0.25, 0)
++        set(("fy", -1))
++        try stereo(screen, 0, 0.25)
++        set(("fy", 0))
++        try stereo(screen, 0, 0.25)
++        set(("fz", -1), ("x", 4))
++        try stereo(screen, 0, 0.0625)
++        set(("x", 1))
++        screen.change(0) { $0.set("heard", .string("ear")) }
++        render()
++        try stereo(screen, 0.25, 0)
++        set(("ear", 0))
++        try stereo(screen, 0, 0.25)
++        screen.change(0) { $0.set("frozen", .bool(true)) }
++        render()
++        XCTAssertTrue(session.paused)
++        try stereo(screen, 0, 0)
++        screen.change(0) { $0.set("frozen", .bool(false)) }
++        render()
++        XCTAssertFalse(session.paused)
++        try stereo(screen, 0, 0.25)
++        XCTAssertEqual(session.stats.plays, plays)
++    }
++
++    func testAudioPlayAtUsesXYZInAScene() throws {
++        let name = "test-spatial-one-shot"
++        LoomAudio.register(name: name, clip: .mono(name: name, samples: [Float](repeating: 0.25, count: 48000)))
++        defer { LoomAudio.unregister(name: name) }
++        let screen = try show("""
++        import audio
++        VStack(spacing: 0) {
++            Scene3D(camera: .ortho(size: 4, position: [0, 0, 0], target: [0, 0, -1]), shadows: false) {
++                Mesh(.box).position([0, 0, -2])
++            }.frame(width: 200, height: 80)
++            Rect().frame(width: 200, height: 20).onTap { audio.playAt("test-spatial-one-shot", [0, 0, -4]) }
++        }.audio(range: 60, rolloff: 1)
++        """)
++        let at = CGPoint(x: 100, y: 90)
++        screen.down(at, button: 0, clicks: 1, modifiers: 0)
++        screen.up(at, button: 0, clicks: 1, modifiers: 0)
++        screen.frame(size, scale: 1, time: 0.1)
++        XCTAssertEqual(screen.sound?.session.activeVoices, 1)
++        try stereo(screen, 0.04419417, 0.04419417)
++    }
++
++    func testThePrimaryListenerStaysWithItsSceneAndSecondaryPauseDoesNotPauseAudio() throws {
++        let screen = try show("""
++        state early = false
++        state main = true
++        state later = true
++        VStack(spacing: 0) {
++            if early {
++                Scene3D(camera: .ortho(size: 4, position: [0, 0, 20]), paused: true) {
++                    Mesh(.box).position([-2, 0, 0]).id("early")
++                }.frame(width: 200, height: 30)
++            }
++            if main {
++                Scene3D(camera: .ortho(size: 4, position: [0, 0, 10])) {
++                    Mesh(.box).position([1, 0, 0]).id("main")
++                }.frame(width: 200, height: 30)
++            }
++            if later {
++                Scene3D(camera: .ortho(size: 4, position: [0, 0, 30]), paused: true) {
++                    Mesh(.box).position([3, 0, 0]).id("later")
++                }.frame(width: 200, height: 30)
++            }
++        }.audio(paused: false)
++        """)
++        let session = try XCTUnwrap(screen.sound).session
++        let primary = try XCTUnwrap(screen.element(withId: "main")), secondary = try XCTUnwrap(screen.element(withId: "later"))
++        XCTAssertEqual(screen.spatialAudioSources.count, 1)
++        XCTAssertEqual(screen.spatialAudioSources.first?.spatialListener()?.position, SIMD3<Float>(0, 0, 10))
++        XCTAssertEqual(session.paused, false)
++        XCTAssertTrue(screen.spatialAudioSources.first?.spatialContains(secondary) == true)
++        XCTAssertEqual(screen.spatialAudioSources.first?.spatialPosition(of: secondary), SIMD3<Float>(3, 0, 0))
++        screen.change(0) { $0.set("early", .bool(true)) }
++        screen.frame(size, scale: 1, time: 0.1)
++        XCTAssertEqual(screen.spatialAudioSources.first?.spatialListener()?.position, SIMD3<Float>(0, 0, 10))
++        XCTAssertFalse(session.paused)
++        screen.change(0) { $0.set("main", .bool(false)) }
++        screen.frame(size, scale: 1, time: 0.2)
++        XCTAssertEqual(screen.spatialAudioSources.first?.spatialListener()?.position, SIMD3<Float>(0, 0, 20))
++        XCTAssertTrue(session.paused)
++        XCTAssertFalse(screen.spatialAudioSources.first?.spatialContains(primary) ?? true)
++        XCTAssertNil(screen.spatialAudioSources.first?.spatialPosition(of: primary))
++        screen.change(0) {
++            $0.set("early", .bool(false))
++            $0.set("later", .bool(false))
++        }
++        screen.frame(size, scale: 1, time: 0.3)
++        XCTAssertTrue(screen.spatialAudioSources.isEmpty)
++        XCTAssertFalse(session.paused)
++    }
++
++    func testRemovingASceneStopsItsLoopAndRecreatingItStartsANewVoice() throws {
++        let name = "test-spatial-removal"
++        LoomAudio.register(name: name, clip: .mono(name: name, samples: [Float](repeating: 0.25, count: 4096)))
++        defer { LoomAudio.unregister(name: name) }
++        let screen = try show("""
++        state mounted = true
++        VStack {
++            if mounted {
++                Scene3D(camera: .ortho(size: 4, position: [0, 0, 0], target: [0, 0, -1])) {
++                    Mesh(.box).position([1, 0, 0]).sound("test-spatial-removal", loop: true, fade: 0).id("source")
++                }.frame(width: 200, height: 100)
++            }
++        }
++        """)
++        let session = try XCTUnwrap(screen.sound).session
++        try stereo(screen, 0, 0.25)
++        let plays = session.stats.plays
++        let element = try XCTUnwrap(screen.element(withId: "source"))
++        screen.change(0) { $0.set("mounted", .bool(false)) }
++        screen.frame(size, scale: 1, time: 0.1)
++        XCTAssertTrue(screen.spatialAudioSources.isEmpty)
++        XCTAssertEqual(session.activeVoices, 0)
++        try stereo(screen, 0, 0)
++        XCTAssertNil(screen.spatialAudioSources.first?.spatialPosition(of: element))
++        screen.change(0) { $0.set("mounted", .bool(true)) }
++        screen.frame(size, scale: 1, time: 0.2)
++        XCTAssertEqual(session.stats.plays, plays + 1)
++        try stereo(screen, 0, 0.25)
++    }
++
++    func testPlainTwoDimensionalMixerPlacementRemainsUnchanged() throws {
++        let name = "test-spatial-2d"
++        LoomAudio.register(name: name, clip: .mono(name: name, samples: [Float](repeating: 0.25, count: 4096)))
++        defer { LoomAudio.unregister(name: name) }
++        let screen = try show("""
++        ZStack { Rect().frame(width: 20, height: 20).id("horn").sound("test-spatial-2d", loop: true, fade: 0).offset(x: 40, y: 0) }.frame(width: 200, height: 100).audio(range: 200, rolloff: 1)
++        """)
++        XCTAssertTrue(screen.spatialAudioSources.isEmpty)
++        try stereo(screen, 0.1344, 0.224)
++    }
++
++    func testASilentSceneDoesNotCreateAnAudioSession() throws {
++        let screen = try show("Scene3D { Mesh(.box) }.frame(width: 200, height: 100)")
++        XCTAssertNil(screen.sound)
++    }
++}
++#endif
+diff --git a/Sources/Loom3D/AudioSpatial3D.swift b/Sources/Loom3D/AudioSpatial3D.swift
+--- a/Sources/Loom3D/AudioSpatial3D.swift
++++ b/Sources/Loom3D/AudioSpatial3D.swift
+@@ -1,6 +1,5 @@
+ import LoomCore
+ import LoomUI
+-import LoomSIMD
+ 
+ extension LoomScenePlugin: LoomSpatialAudioSource {
+     public var spatialIs3D: Bool { true }
+@@ -19,11 +18,6 @@
+     }
+ 
+     public func spatialListener() -> LoomAudioListener? {
+-        let d = lookTarget - eye
+-        let len = simd_length(d)
+-        let forward = len > 1e-5 ? d / len : SIMD3<Float>(0, 0, -1)
+-        var up = SIMD3<Float>(0, 1, 0)
+-        if abs(simd_dot(forward, up)) > 0.999 { up = SIMD3<Float>(0, 0, -1) }
+-        return LoomAudioListener(position: eye, forward: forward, up: up)
++        SceneAudio3D.listener(eye: eye, target: lookTarget)
+     }
+ }
+diff --git a/Sources/Loom3D/Portable/Scene.swift b/Sources/Loom3D/Portable/Scene.swift
+--- a/Sources/Loom3D/Portable/Scene.swift
++++ b/Sources/Loom3D/Portable/Scene.swift
+@@ -339,8 +339,12 @@
+ 
+ public final class Scene3DModel {
+     public internal(set) var nodes: [Node3D] = [] {
+-        didSet { cachedNavigationNodes = nil }
+-    }
++        didSet {
++            cachedNavigationNodes = nil
++            nodesVersion &+= 1
++        }
++    }
++    private(set) var nodesVersion: UInt64 = 0
+     private var cachedNavigationNodes: [Node3D]?
+     var batches: [Batch] = []
+     var batchIndex: [BatchKey: Int] = [:]
+diff --git a/Sources/Loom3D/Portable/SceneAudio3D.swift b/Sources/Loom3D/Portable/SceneAudio3D.swift
+new file mode 100644
+--- /dev/null
++++ b/Sources/Loom3D/Portable/SceneAudio3D.swift
+@@ -0,0 +1,13 @@
++import LoomUI
++import LoomSIMD
++
++enum SceneAudio3D {
++    static func listener(eye: F3, target: F3) -> LoomAudioListener {
++        let d = target - eye
++        let len = simd_length(d)
++        let forward = len > 1e-5 ? d / len : F3(0, 0, -1)
++        var up = F3(0, 1, 0)
++        if abs(simd_dot(forward, up)) > 0.999 { up = F3(0, 0, -1) }
++        return LoomAudioListener(position: eye, forward: forward, up: up)
++    }
++}
+diff --git a/Sources/Loom3D/Portable/SceneDriver3D.swift b/Sources/Loom3D/Portable/SceneDriver3D.swift
+--- a/Sources/Loom3D/Portable/SceneDriver3D.swift
++++ b/Sources/Loom3D/Portable/SceneDriver3D.swift
+@@ -3,8 +3,10 @@
+ import LoomGame
+ import LoomSIMD
+ import protocol LoomUI.LoomModelAssetSource
+-
+-public final class SceneDriver3D {
++import protocol LoomUI.LoomSpatialAudioSource
++import struct LoomUI.LoomAudioListener
++
++public final class SceneDriver3D: LoomSpatialAudioSource {
+     public static let maxScenes = 4
+     static let longestStep = 0.1
+ 
+@@ -28,6 +30,9 @@
+     private var ticking = true
+     private var size = CGSize.zero
+     private var looksAt: F3?
++    private var lookTarget = F3(0, 0, -1)
++    private(set) var audioNodes: Set<ObjectIdentifier>?
++    private var audioNodesVersion: UInt64 = 0
+     private var settled = true
+     private var stirred = false
+     private var lastTick = 0.0
+@@ -119,6 +124,40 @@
+     public var width: Int { raster.width }
+     public var height: Int { raster.height }
+ 
++    public var spatialIs3D: Bool { true }
++
++    public var spatialPaused: Bool {
++        if let c = container, case let .record(r) = c.style.scene3d, let p = r["paused"] { return p.isTruthy }
++        return paused
++    }
++
++    private func spatialNode(_ element: Element) -> Node3D? {
++        guard let container, !container.style.hidden, let node = scene.existing(element) else { return nil }
++        var ancestor: Element? = element
++        while let parent = ancestor, parent.kind != .scene3D {
++            guard !parent.style.hidden else { return nil }
++            ancestor = parent.parent
++        }
++        guard ancestor === container else { return nil }
++        if audioNodes == nil || audioNodesVersion != scene.nodesVersion {
++            audioNodes = Set(scene.authoredNodes.map(ObjectIdentifier.init))
++            audioNodesVersion = scene.nodesVersion
++        }
++        return audioNodes?.contains(ObjectIdentifier(node)) == true ? node : nil
++    }
++
++    public func spatialContains(_ element: Element) -> Bool {
++        spatialNode(element) != nil
++    }
++
++    public func spatialPosition(of element: Element) -> SIMD3<Float>? {
++        spatialNode(element)?.worldPosition
++    }
++
++    public func spatialListener() -> LoomAudioListener? {
++        SceneAudio3D.listener(eye: view.eye, target: lookTarget)
++    }
++
+     public func sync(_ element: Element, primary: Bool = true) {
+         if self.primary != primary {
+             self.primary = primary
+@@ -127,12 +166,16 @@
+         }
+         if container !== element {
+             container = element
++            audioNodes = nil
+             scene.structureDirty = true
+             needsDraw = true
+         }
+         var changed = element.style.scene3d != spec
+         if changed { configure(element.style.scene3d) }
+-        if scene.sync(element) { (needsUpdate, needsDraw, changed) = (true, true, true) }
++        if scene.sync(element) {
++            (needsUpdate, needsDraw, changed) = (true, true, true)
++            if audioNodes != nil, audioNodesVersion != scene.nodesVersion { audioNodes = nil }
++        }
+         if scene.hasPendingModels, scene.refreshPendingModels() { (needsUpdate, needsDraw, changed) = (true, true, true) }
+         syncPhysics()
+         if scene.batchesDirty { scene.rebuildBatches() }
+@@ -336,6 +379,7 @@
+             ? SceneShadows3D.fit(direction: view.lighting.direction, viewProj: view.viewProj, distance: distance, ortho: camera.ortho, fogFar: view.fog?.far)
+             : nil
+         view.eye = position
++        lookTarget = target
+         view.right = F3(turn.columns.0.x, turn.columns.1.x, turn.columns.2.x)
+         view.up = F3(turn.columns.0.y, turn.columns.1.y, turn.columns.2.y)
+         scene.viewPlanes = M3D.frustumPlanes(view.viewProj)
+diff --git a/Tests/Loom3DPortableTests/SceneAudio3DTests.swift b/Tests/Loom3DPortableTests/SceneAudio3DTests.swift
+new file mode 100644
+--- /dev/null
++++ b/Tests/Loom3DPortableTests/SceneAudio3DTests.swift
+@@ -0,0 +1,206 @@
++@testable import Loom3D
++import LoomCompiler
++@testable import LoomCore
++import Foundation
++import LoomSIMD
++import XCTest
++
++final class SceneAudio3DTests: XCTestCase {
++    private final class Stage {
++        let runtime: LoomRuntime
++        let driver: SceneDriver3D
++        private var container: Element?
++
++        init(_ text: String, trust: LoomTrust = .app) throws {
++            runtime = LoomRuntime(document: try LoomCompiler.compile(text), trust: .app)
++            driver = SceneDriver3D(trust: trust)
++            sync()
++        }
++
++        func sync() {
++            _ = runtime.flush()
++            if runtime.root.kind == .scene3D { container = runtime.root }
++            runtime.root.forEachDescendant { if $0.kind == .scene3D { self.container = $0 } }
++            container?.frame = CGRect(x: 0, y: 0, width: 100, height: 100)
++            if let container { driver.sync(container) }
++        }
++
++        func draw() -> Bool { driver.draw(width: 100, height: 100) }
++
++        func bind(_ target: SceneDriver3D) {
++            if let container { target.sync(container) }
++        }
++
++        func element(_ id: String) throws -> Element {
++            var found: Element?
++            if runtime.root.style.id == id { found = runtime.root }
++            runtime.root.forEachDescendant { if $0.style.id == id { found = $0 } }
++            return try XCTUnwrap(found)
++        }
++    }
++
++    func testSharedListenerBasisMatchesNativeFallbacks() {
++        let origin = F3(1, 2, 3)
++        let regular = SceneAudio3D.listener(eye: origin, target: origin + F3(3, 0, 4))
++        XCTAssertEqual(regular.position, origin)
++        XCTAssertEqual(regular.forward, F3(0.6, 0, 0.8))
++        XCTAssertEqual(regular.up, F3(0, 1, 0))
++        for sign in [Float(-1), 1] {
++            let vertical = SceneAudio3D.listener(eye: origin, target: origin + F3(0, sign, 0))
++            XCTAssertEqual(vertical.forward, F3(0, sign, 0))
++            XCTAssertEqual(vertical.up, F3(0, 0, -1))
++        }
++        let same = SceneAudio3D.listener(eye: origin, target: origin)
++        XCTAssertEqual(same.forward, F3(0, 0, -1))
++        XCTAssertEqual(same.up, F3(0, 1, 0))
++        let tiny = SceneAudio3D.listener(eye: .zero, target: F3(0.000001, 0, 0))
++        XCTAssertEqual(tiny.forward, same.forward)
++    }
++
++    func testActualSceneWorldPositionAndRenderedCameraFollowStateWithoutExtraClock() throws {
++        let stage = try Stage("""
++        state x = 1.0
++        state turned = false
++        state frozen = false
++        VStack {
++            Scene3D(camera: .ortho(size: 12, position: [turned ? 10 : 0, 0, turned ? 0 : 10], target: [0, 0, 0]), paused: frozen, shadows: false) {
++                Group { Mesh(.box).position([x, 2, 3]).id("source") }.position([5, 2, -3]).scale([2, 3, 4])
++                Mesh(.box).position([-1, 0, 0]).visible(false).id("invisible")
++            }.frame(width: 100, height: 100)
++            Rect().id("ordinary")
++        }
++        """)
++        let driver = stage.driver
++        XCTAssertNil(driver.audioNodes)
++        XCTAssertEqual(driver.spatialListener()?.position, F3(0, 0, 0))
++        XCTAssertTrue(stage.draw())
++        XCTAssertFalse(driver.wantsClock)
++        XCTAssertNil(driver.audioNodes)
++        let source = try stage.element("source"), ordinary = try stage.element("ordinary")
++        let invisible = try stage.element("invisible")
++        XCTAssertTrue(driver.spatialIs3D)
++        XCTAssertTrue(driver.spatialContains(source))
++        XCTAssertEqual(driver.spatialPosition(of: source), F3(7, 8, 9))
++        XCTAssertTrue(driver.spatialContains(invisible))
++        XCTAssertEqual(driver.spatialPosition(of: invisible), F3(-1, 0, 0))
++        XCTAssertFalse(driver.spatialContains(ordinary))
++        XCTAssertNil(driver.spatialPosition(of: ordinary))
++        XCTAssertEqual(driver.spatialListener()?.position, F3(0, 0, 10))
++        XCTAssertEqual(driver.spatialListener()?.forward, F3(0, 0, -1))
++        XCTAssertEqual(driver.spatialListener()?.up, F3(0, 1, 0))
++        let before = driver.audioNodes
++        XCTAssertNotNil(before)
++        for _ in 0..<20 {
++            XCTAssertTrue(driver.spatialContains(source))
++            _ = driver.spatialListener()
++        }
++        XCTAssertEqual(driver.audioNodes, before)
++        XCTAssertFalse(driver.wantsClock)
++        XCTAssertFalse(stage.draw())
++        stage.runtime.set("x", .double(2))
++        stage.runtime.set("turned", .bool(true))
++        stage.sync()
++        XCTAssertTrue(stage.draw())
++        XCTAssertEqual(driver.spatialPosition(of: source), F3(9, 8, 9))
++        XCTAssertEqual(driver.spatialListener()?.position, F3(10, 0, 0))
++        XCTAssertEqual(driver.spatialListener()?.forward, F3(-1, 0, 0))
++        stage.runtime.set("frozen", .bool(true))
++        _ = stage.runtime.flush()
++        XCTAssertTrue(driver.spatialPaused)
++        stage.sync()
++        XCTAssertFalse(driver.wantsClock)
++        stage.runtime.set("frozen", .bool(false))
++        stage.sync()
++        XCTAssertFalse(driver.spatialPaused)
++        let pose = driver.spatialListener()
++        XCTAssertTrue(driver.spatialContains(source))
++        let membership = driver.audioNodes
++        XCTAssertNotNil(membership)
++        for _ in 0..<4 {
++            driver.release()
++            XCTAssertEqual(driver.audioNodes, membership)
++            XCTAssertEqual(driver.spatialListener(), pose)
++            XCTAssertEqual(driver.spatialPosition(of: source), F3(9, 8, 9))
++            XCTAssertFalse(driver.wantsClock)
++        }
++        XCTAssertTrue(stage.draw())
++        XCTAssertEqual(driver.spatialPosition(of: source), F3(9, 8, 9))
++    }
++
++    func testListenerUsesTheActualEasedFollowCamera() throws {
++        let stage = try Stage("""
++        state x = 0.0
++        Scene3D(camera: .follow("hero", offset: [0, 0, 10], smoothing: 0.1, size: 4)) {
++            Mesh(.box).position([x, 0, 0]).id("hero")
++        }
++        """)
++        XCTAssertTrue(stage.draw())
++        XCTAssertEqual(stage.driver.spatialListener()?.position, F3(0, 0, 10))
++        let hero = try stage.element("hero")
++        stage.runtime.set("x", .double(2))
++        stage.sync()
++        XCTAssertTrue(stage.draw())
++        XCTAssertEqual(stage.driver.spatialPosition(of: hero), F3(2, 0, 0))
++        XCTAssertEqual(stage.driver.spatialListener()?.position, F3(0, 0, 10))
++        stage.driver.advance(0.1)
++        XCTAssertTrue(stage.draw())
++        let listener = try XCTUnwrap(stage.driver.spatialListener())
++        XCTAssertEqual(listener.position.x, 2 * (1 - Float(exp(-1.0))), accuracy: 0.0001)
++        XCTAssertEqual(listener.position.y, 0)
++        XCTAssertEqual(listener.position.z, 10)
++        XCTAssertEqual(listener.forward, F3(0, 0, -1))
++        for _ in 0..<120 where stage.driver.wantsClock {
++            stage.driver.advance(1 / 60)
++            _ = stage.draw()
++        }
++        XCTAssertFalse(stage.driver.wantsClock)
++        XCTAssertEqual(stage.driver.spatialListener()?.position, F3(2, 0, 10))
++    }
++
++    func testForeignHiddenRemovedAndTrustDroppedNodesAreNotSpatialMembers() throws {
++        let stage = try Stage("""
++        state mounted = true
++        state hidden = false
++        state sceneHidden = false
++        Scene3D {
++            if mounted { Mesh(.box).hidden(hidden).id("source") }
++        }.hidden(sceneHidden)
++        """)
++        let source = try stage.element("source")
++        let other = try Stage("Scene3D { Mesh(.box).id(\"source\") }")
++        XCTAssertFalse(other.driver.spatialContains(source))
++        XCTAssertNil(other.driver.audioNodes)
++        XCTAssertFalse(stage.driver.spatialContains(try other.element("source")))
++        XCTAssertNil(stage.driver.audioNodes)
++        XCTAssertTrue(stage.driver.spatialContains(source))
++        stage.runtime.set("sceneHidden", .bool(true))
++        stage.sync()
++        XCTAssertFalse(stage.driver.spatialContains(source))
++        XCTAssertNil(stage.driver.spatialPosition(of: source))
++        stage.runtime.set("sceneHidden", .bool(false))
++        stage.sync()
++        XCTAssertTrue(stage.driver.spatialContains(source))
++        stage.runtime.set("hidden", .bool(true))
++        stage.sync()
++        XCTAssertFalse(stage.driver.spatialContains(source))
++        XCTAssertNil(stage.driver.spatialPosition(of: source))
++        stage.runtime.set("mounted", .bool(false))
++        stage.sync()
++        XCTAssertFalse(stage.driver.spatialContains(source))
++        stage.runtime.set("hidden", .bool(false))
++        stage.runtime.set("mounted", .bool(true))
++        stage.sync()
++        let replacement = try stage.element("source")
++        XCTAssertTrue(stage.driver.spatialContains(replacement))
++        other.bind(stage.driver)
++        XCTAssertNil(stage.driver.audioNodes)
++        XCTAssertFalse(stage.driver.spatialContains(replacement))
++        XCTAssertTrue(stage.driver.spatialContains(try other.element("source")))
++        let body = (0...500).map { "Mesh(.box).id(\"part.\($0)\")" }.joined(separator: "\n")
++        let capped = try Stage("Scene3D {\n\(body)\n}", trust: .untrusted)
++        XCTAssertEqual(capped.driver.scene.authoredNodes.count, 500)
++        XCTAssertTrue(capped.driver.spatialContains(try capped.element("part.499")))
++        XCTAssertFalse(capped.driver.spatialContains(try capped.element("part.500")))
++        XCTAssertNil(capped.driver.spatialPosition(of: try capped.element("part.500")))
++    }
++}
