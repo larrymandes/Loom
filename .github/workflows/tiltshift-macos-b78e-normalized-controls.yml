@@ -1,0 +1,363 @@
+name: Diagnose native TiltShift with identical compiler-only expression split
+on:
+  push:
+    branches: [dot-tiltshift-macos-b78e-normalized-controls]
+    paths:
+      - '.github/workflows/tiltshift-macos-b78e-normalized-controls.yml'
+      - '.dot-tiltshift/TiltShift-portable-private.patch'
+      - '.dot-tiltshift/TiltShiftMetalControlTests.swift'
+concurrency:
+  group: tiltshift-macos-b78e-normalized-controls-${{ github.ref }}
+  cancel-in-progress: false
+permissions:
+  contents: read
+jobs:
+  native:
+    name: Baseline and candidate with identical compiler-only split on one Intel macOS runner
+    runs-on: macos-26-intel
+    timeout-minutes: 120
+    env:
+      OFFICIAL_BASE: b78e099ccb7c093429f2f2ad979122c6f8b8d26b
+      OVERLAY_SHA: debca0cf59bcc78d5cc0acb8e3a1cecb068bc8e6238d29822b49234950f4b5c8
+      KERNEL_SHA: ee179f6810384bd9e75ca96e9d8be70aaceb8cd268e89edb6cf85d66dd155b44
+      CONTROL_SHA: 16517377bdb116b8083e19be148ab44ef4929e3c6195fc94eaf2c2f3e5852528
+      MANIFEST_BLOB: 1b24120b9e9a4c4460e79219f1aac536dcb8684a
+      NATIVE_RENDERER_BLOB: a846a36fa9b19134b0c8be1372b2fbe4db0e4537
+      ORIGINAL_CONFIG_BLOB: 201e0a8b682a7cd1802f6f9193f94891ab790211
+      ASCII_SOURCE_BLOB: bd3080ac96392232708915e1f724a8838e623c5b
+      ASCII_ORIGINAL_SHA: d634741bed95c2dce5382dbabbbba0a76e011b72167e80406803ca745f136d4f
+      ASCII_NORMALIZED_BLOB: f39c63763afb9acb71a08b87c2eac9b47ef909f8
+      ASCII_NORMALIZED_SHA: 11fa805ec18206cc5d251cf171276bac7cb996f06c7faf2c23d0682483b9dc3b
+      ASCII_MATH_BLOB: 65fa6ffe0cecf67e12910073ad6b3d7f7ab9727f
+      NATIVE_TEST_BLOB: 1022a9830a4c0d6b5437b8b417f6c7776e28c6f2
+      UNRELATED_TEST_BLOB: 9fbdc15b3f203f7179cbd47500ad06ae739b046a
+      ASCII_DRIVER_TEST_BLOB: b636c89f49a540c2ec36276b8f939344592318a3
+      ASCII_BUFFER_TEST_BLOB: 12dc6b388acab393b848932a0bec4bc23a4231c7
+      ASCII_CELLS_TEST_BLOB: cc023d49f6c36a5a71a868559f7167c562e51c21
+      ASCII_CONFIG_TEST_BLOB: a1e4ce7b20796a07d817b12ca101581f0ad4f877
+      DRIVER_TEST_BLOB: da71feb43329b8209e0ef7a124574bf720bed1cb
+      DRIVER_EMITTER_TEST_BLOB: 8cbceb477077cdf6e26aae57c27a71e351280fbb
+      EMITTER_TEST_BLOB: 12b1e6f1d01e5ca543b003e680a89bd375204959
+      SPRITE_TEST_BLOB: fcb5462d6dab6b268afa0046cce17fcf9468b5b3
+      PHYSICS_TEST_BLOB: 5dccb3ea9e9fb3f7e93744db8ef058ff6955ef43
+      MODEL_TEST_BLOB: b1bd2d40fc709c2aa6890718acc9c5a4cb2629f1
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+        with:
+          ref: ${{ github.sha }}
+          path: overlay
+          persist-credentials: false
+      - name: Fetch immutable official source and verify both private input hashes
+        shell: bash
+        run: |
+          set -euo pipefail
+          test "$GITHUB_REF" = refs/heads/dot-tiltshift-macos-b78e-normalized-controls
+          test "$(git -C overlay rev-parse HEAD)" = "$GITHUB_SHA"
+          [[ "$OFFICIAL_BASE" =~ ^[0-9a-f]{40}$ ]]
+          [[ "$OVERLAY_SHA" =~ ^[0-9a-f]{64}$ ]]
+          [[ "$KERNEL_SHA" =~ ^[0-9a-f]{64}$ ]]
+          root=$(pwd -P)
+          mkdir "$root/tilt-native-controls"
+          hash256() { shasum -a 256 "$1" | cut -d' ' -f1; }
+          : > "$root/empty-gitconfig"
+          git -C overlay cat-file blob "$GITHUB_SHA:.dot-tiltshift/TiltShift-portable-private.patch" > "$root/reviewed.patch"
+          git -C overlay cat-file blob "$GITHUB_SHA:.dot-tiltshift/TiltShiftMetalControlTests.swift" > "$root/control.swift"
+          test "$(hash256 "$root/reviewed.patch")" = "$OVERLAY_SHA"
+          test "$(hash256 "$root/control.swift")" = "$CONTROL_SHA"
+          mkdir upstream
+          git -C upstream init
+          git -C upstream config core.autocrlf false
+          git -C upstream config core.eol lf
+          env -u GITHUB_TOKEN -u GH_TOKEN GIT_TERMINAL_PROMPT=0 GIT_CONFIG_NOSYSTEM=1 GIT_CONFIG_GLOBAL="$root/empty-gitconfig" git -C upstream -c credential.helper= -c credential.interactive=never -c http.extraHeader= fetch --no-tags --depth=1 https://github.com/TelegramMessenger/Loom.git "$OFFICIAL_BASE"
+          git -C upstream checkout --detach FETCH_HEAD
+          test "$(git -C upstream rev-parse HEAD)" = "$OFFICIAL_BASE"
+          test -z "$(git -C upstream status --porcelain --untracked-files=all)"
+          test "$(git -C upstream hash-object Package.swift)" = "$MANIFEST_BLOB"
+          test "$(git -C upstream hash-object Sources/Loom3D/Renderer3D.swift)" = "$NATIVE_RENDERER_BLOB"
+          test "$(git -C upstream hash-object Sources/Loom3D/TiltShift3D.swift)" = "$ORIGINAL_CONFIG_BLOB"
+          test "$(git -C upstream hash-object Sources/Loom3D/Portable/AsciiCells3D.swift)" = "$ASCII_SOURCE_BLOB"
+          test "$(hash256 upstream/Sources/Loom3D/Portable/AsciiCells3D.swift)" = "$ASCII_ORIGINAL_SHA"
+          test "$(git -C upstream hash-object Sources/Loom3D/Portable/Math3D.swift)" = "$ASCII_MATH_BLOB"
+          git -C upstream apply --check --whitespace=error-all "$root/reviewed.patch"
+          bash upstream/scripts/unsafe-diff.sh - < "$root/reviewed.patch"
+          test ! -e upstream/Tests/Loom3DTests/TiltShiftMetalControlTests.swift
+          test ! -e upstream/Tests/Loom3DTests/TiltShiftMetalParityTests.swift
+          printf 'Official base %s\nOverlay commit %s\nOverlay SHA256 %s\nKernel SHA256 %s\nControl SHA256 %s\n' "$OFFICIAL_BASE" "$GITHUB_SHA" "$OVERLAY_SHA" "$KERNEL_SHA" "$CONTROL_SHA" | tee "$root/tilt-native-controls/provenance.log"
+      - name: Select stock Xcode and Metal compiler
+        run: |
+          set -euo pipefail
+          test "$(uname -m)" = x86_64
+          test -d /Applications/Xcode_26.2.app
+          sudo xcode-select --switch /Applications/Xcode_26.2.app
+          xcodebuild -version
+          xcrun -f metal || xcodebuild -downloadComponent MetalToolchain
+          xcrun -f metal
+      - uses: swift-actions/setup-swift@364295d9c23900ce04d4e5cc708387921b4e50f9
+        with:
+          swift-version: '6.2.3'
+      - name: Execute identical controls and existing native/ASCII tests before and after the reviewed candidate
+        shell: bash
+        working-directory: upstream
+        run: |
+          set -euo pipefail
+          root=$(cd .. && pwd -P)
+          upstream="$root/upstream"
+          logs="$root/tilt-native-controls"
+          patch="$root/reviewed.patch"
+          control="$root/control.swift"
+          control_path=Tests/Loom3DTests/TiltShiftMetalControlTests.swift
+          ascii_path=Sources/Loom3D/Portable/AsciiCells3D.swift
+          filter='TiltShift|SceneDriverAsciiTests|AsciiBuffer3DTests|AsciiCells3DTests|AsciiConfig3DTests'
+          unset LOOM_PORTABLE LOOM_TILTSHIFT_BENCH GITHUB_TOKEN GH_TOKEN
+          swift --version | tee "$logs/swift-version.log"
+          grep -E 'Swift version 6\.2\.3([ .(-]|$)' "$logs/swift-version.log"
+          grep -E '^Target: x86_64-apple-macosx' "$logs/swift-version.log"
+          hash256() { shasum -a 256 "$1" | cut -d' ' -f1; }
+          verify_unchanged() {
+            test "$(git hash-object Package.swift)" = "$MANIFEST_BLOB" || return 1
+            test "$(git hash-object Tests/LoomUITests/GPUIMirrorTracksTests.swift)" = "$UNRELATED_TEST_BLOB" || return 1
+            test "$(git hash-object Tests/Loom3DTests/TiltShiftTests.swift)" = "$NATIVE_TEST_BLOB" || return 1
+            test "$(git hash-object Tests/Loom3DPortableTests/SceneDriverAsciiTests.swift)" = "$ASCII_DRIVER_TEST_BLOB" || return 1
+            test "$(git hash-object Tests/Loom3DPortableTests/AsciiBuffer3DTests.swift)" = "$ASCII_BUFFER_TEST_BLOB" || return 1
+            test "$(git hash-object Tests/Loom3DPortableTests/AsciiCells3DTests.swift)" = "$ASCII_CELLS_TEST_BLOB" || return 1
+            test "$(git hash-object Tests/Loom3DPortableTests/AsciiConfig3DTests.swift)" = "$ASCII_CONFIG_TEST_BLOB" || return 1
+            test "$(git hash-object Tests/Loom3DPortableTests/SceneDriver3DTests.swift)" = "$DRIVER_TEST_BLOB" || return 1
+            test "$(git hash-object Tests/Loom3DPortableTests/SceneDriverEmitterTests.swift)" = "$DRIVER_EMITTER_TEST_BLOB" || return 1
+            test "$(git hash-object Tests/Loom3DPortableTests/Emitter3DTests.swift)" = "$EMITTER_TEST_BLOB" || return 1
+            test "$(git hash-object Tests/Loom3DPortableTests/SceneSprite3DTests.swift)" = "$SPRITE_TEST_BLOB" || return 1
+            test "$(git hash-object Tests/Loom3DPortableTests/ScenePhysics3DTests.swift)" = "$PHYSICS_TEST_BLOB" || return 1
+            test "$(git hash-object Tests/Loom3DPortableTests/SceneDriverModelTests.swift)" = "$MODEL_TEST_BLOB" || return 1
+            test "$(git hash-object Sources/Loom3D/Portable/Math3D.swift)" = "$ASCII_MATH_BLOB" || return 1
+          }
+          cp Package.swift "$root/official-manifest.swift"
+          test "$(git hash-object "$ascii_path")" = "$ASCII_SOURCE_BLOB"
+          test "$(hash256 "$ascii_path")" = "$ASCII_ORIGINAL_SHA"
+          cp "$ascii_path" "$root/official-ascii-cells.swift"
+          focused=false
+          ascii_normalized=false
+          phase=baseline
+          normalize_ascii() {
+            test "$(git hash-object "$ascii_path")" = "$ASCII_SOURCE_BLOB"
+            test "$(hash256 "$ascii_path")" = "$ASCII_ORIGINAL_SHA"
+            ascii_normalized=true
+            python3 - "$ascii_path" <<'PY'
+          import hashlib, os, pathlib, sys
+          path = pathlib.Path(sys.argv[1])
+          data = path.read_bytes()
+          old = (b"        let x = (c + 2 * e + h) - (a + 2 * d + f)\n"
+                 b"        let y = (f + 2 * g + h) - (a + 2 * b + c)\n")
+          new = (b"        let xPositive: F3 = (c + Float(2) * e) + h\n"
+                 b"        let xNegative: F3 = (a + Float(2) * d) + f\n"
+                 b"        let x: F3 = xPositive - xNegative\n"
+                 b"        let yPositive: F3 = (f + Float(2) * g) + h\n"
+                 b"        let yNegative: F3 = (a + Float(2) * b) + c\n"
+                 b"        let y: F3 = yPositive - yNegative\n")
+          assert hashlib.sha256(data).hexdigest() == os.environ["ASCII_ORIGINAL_SHA"]
+          assert data.count(old) == 1
+          normalized = data.replace(old, new, 1)
+          assert hashlib.sha256(normalized).hexdigest() == os.environ["ASCII_NORMALIZED_SHA"]
+          path.write_bytes(normalized)
+          PY
+            test "$(git hash-object "$ascii_path")" = "$ASCII_NORMALIZED_BLOB"
+            git diff --binary -- "$ascii_path" > "$logs/$phase-compiler-normalization.diff"
+            test -s "$logs/$phase-compiler-normalization.diff"
+            printf '%s: identical compiler-only Float/SIMD expression split; original %s, normalized %s\n' "$phase" "$ASCII_ORIGINAL_SHA" "$ASCII_NORMALIZED_SHA" | tee -a "$logs/normalization.log"
+          }
+          restore_manifest() {
+            if [[ "$focused" == true ]]; then
+              cp "$root/official-manifest.swift" Package.swift || return 1
+              verify_unchanged || return 1
+              test "$(git hash-object "$ascii_path")" = "$ASCII_NORMALIZED_BLOB" || return 1
+              git status --porcelain --untracked-files=all > "$logs/$phase-after.status" || return 1
+              cmp "$logs/$phase-before.status" "$logs/$phase-after.status" || return 1
+              git diff --binary > "$root/$phase-after.diff" || return 1
+              cmp "$root/$phase-before.diff" "$root/$phase-after.diff" || return 1
+              focused=false
+            fi
+          }
+          restore_ascii() {
+            if [[ "$ascii_normalized" == true ]]; then
+              cp "$root/official-ascii-cells.swift" "$ascii_path" || return 1
+              test "$(git hash-object "$ascii_path")" = "$ASCII_SOURCE_BLOB" || return 1
+              test "$(hash256 "$ascii_path")" = "$ASCII_ORIGINAL_SHA" || return 1
+              git diff --exit-code -- "$ascii_path" || return 1
+              ascii_normalized=false
+            fi
+          }
+          restore_all() {
+            local incoming=$?
+            local failed=0
+            restore_manifest || failed=1
+            restore_ascii || failed=1
+            if [[ "$failed" != 0 ]]; then exit 1; fi
+            return "$incoming"
+          }
+          trap restore_all EXIT
+          focus_manifest() {
+            verify_unchanged
+            git status --porcelain --untracked-files=all > "$logs/$phase-before.status"
+            git diff --binary > "$root/$phase-before.diff"
+            focused=true
+            swift package dump-package > "$logs/$phase-manifest-before.json"
+            cat >> Package.swift <<'SWIFT'
+
+          package.targets.removeAll { $0.type == .test && !["Loom3DTests", "Loom3DPortableTests"].contains($0.name) }
+          SWIFT
+            swift package dump-package > "$logs/$phase-manifest-focused.json"
+            python3 - "$logs" "$phase" <<'PY'
+          import json, pathlib, sys
+          logs, phase = pathlib.Path(sys.argv[1]), sys.argv[2]
+          before = json.loads((logs / (phase + "-manifest-before.json")).read_text())
+          after = json.loads((logs / (phase + "-manifest-focused.json")).read_text())
+          keep = {"Loom3DTests", "Loom3DPortableTests"}
+          assert {t["name"] for t in after["targets"] if t["type"] == "test"} == keep
+          assert any(t["name"] == "LoomUITests" and t["type"] == "test" for t in before["targets"])
+          expected = dict(before)
+          expected["targets"] = [t for t in before["targets"] if t["type"] != "test" or t["name"] in keep]
+          assert after == expected, "Only unrelated test targets may be removed; all product targets/dependencies must match"
+          print(phase + ": unchanged native product graph, two Scene3D test targets only")
+          PY
+          }
+          cat > "$logs/common-required-tests.txt" <<'TESTS'
+          testClearAndVertexFragmentWrites
+          testNativePyramidAndFinalReadbacks
+          testTheArgumentCompilesParsesAndClamps
+          testTheBandStaysSharpTheEdgesBlurAndOffCostsNothing
+          testHiddenScenesReleaseTheLevelsAndAsciiFramesBlurAfterTheGlyphPass
+          testSwitchingFromPlainToAsciiKeepsTheTargetSizeAndRestoresTheOriginalFrame
+          testAnimatedSkyRequestsFramesOnlyWhenRunningAndReusesTheAtlas
+          testTheAsciiPassSkipsEmitterSpritesAndReleasesTheirClock
+          testQuietDotsDoNotDependOnTheRampAndAnInvalidMaskIsIgnored
+          testFailedResizeDoesNotConsumeAPendingChange
+          testAnOversizedGridIsRejectedBeforeCallingTheMaskProvider
+          testTallCellsKeepTheSamplingGridInsideTheBudgetWhenOneAxisCannotShrink
+          testSmallCellsRespectTheRemainingTextureBudget
+          testOneCenterSampleControlsColorDepthAndMetadata
+          testPerspectiveCorrectDistanceAndNormalWithLinearScreenDepth
+          testMeshesVoxelsAndDoubleSidedModelsShareNodeSets
+          testPackedTerrainStylesReachTheGBuffer
+          testSetLimitAcrossBandsAndReleasingTheBuffers
+          testLinearLightAndBilinearSamplingUseRasterChannelOrder
+          testLightAndDarkPaperAndNodeExposure
+          testOneTexelCoversTheGridAndAnIncompleteFrameIsRejected
+          testSilhouetteSurvivesSuppressedEdgesButPlainKeepsTheOriginalImage
+          testNormalEdgesAndLumaEdgesRespectSurfaceStyleAndNodeFlags
+          testWaterAnimationAndQuietGrassHaveDifferentGlyphRanges
+          testSkyStarsAndHorizonIgnoreFogAndTints
+          testFogThenTintThenPalette
+          testAerialFadingUsesTheDecodedDistanceAndGroundDimmingOnlyTouchesGrass
+          testGlowReachesTheNeighbourWithoutChangingItsSurface
+          testHeroRequiresAQuarterAndFineRequiresHalfInsideTheRectangle
+          testFineTilesArePackedByParentThenByRow
+          testFineSilhouetteNeedsOnlyOneVote
+          testFlagsDefaultsAndLimits
+          testGlyphsKeepOrderAndEdgePositionsWhenASymbolIsMissing
+          testEmptyFontKeepsAValidSlotInEveryRange
+          TESTS
+          cat > "$logs/candidate-required-tests.txt" <<'TESTS'
+          testPortableMatchesMetalOnRawTextures
+          testSceneTiltShiftBlursEdgesWithoutChangingBandAlphaOrRest
+          testReleaseResizeAndInvalidTargetRecoverTheEffect
+          testTiltShiftConfigurationAndSharedPyramidSizes
+          testReusedPyramidAcrossResizeAndAnimationMatchesFresh
+          testInvalidRequestsAndInsufficientScratchFailAtomically
+          testParallelMatchesConstrainedSerialWithPartialBandsAndOddExtents
+          testDirectShaderOracleOddEvenOneAndMultipleLevels
+          testClampToEdgeAndAsymmetricFocus
+          testFourByFourCornerImpulseHasExactUNORMGolden
+          testConstantColorAndVaryingAlphaStayExactlyUnchanged
+          testInvalidMutatedFrameReleasesAndLeavesInputUntouched
+          testPersistentPyramidChangingLevelCountNeverUsesStalePixels
+          testNoEffectTinyTargetsAndBudgetDoNotModifyInput
+          testPausedEmitterChangesAreDrawnBeforeTiltShiftAndLinearSkipsThePass
+          testActualRetainedCapacityWithoutScratchRejectsAtomically
+          testAsciiFinalGlyphImageIsBlurredAndSharpRowsRemainUntouched
+          TESTS
+          inject_control() {
+            test ! -e "$control_path"
+            cp "$control" "$control_path"
+            test "$(hash256 "$control_path")" = "$CONTROL_SHA"
+          }
+          run_tests() {
+            normalize_ascii
+            focus_manifest
+            set +e
+            swift test --test-product LoomPackageTests --filter "$filter" -Xswiftc -Xfrontend -Xswiftc -disable-round-trip-debug-types 2>&1 | tee "$logs/$phase-native.log"
+            test_status=${PIPESTATUS[0]}
+            set -e
+            printf '%s\n' "$test_status" > "$logs/$phase-exit-status"
+            restore_manifest
+            restore_ascii
+            test "$(hash256 "$control_path")" = "$CONTROL_SHA"
+            python3 - "$logs" "$phase" <<'PY'
+          import pathlib, re, sys
+          logs, phase = pathlib.Path(sys.argv[1]), sys.argv[2]
+          data = (logs / (phase + "-native.log")).read_text(errors="replace")
+          required = (logs / "common-required-tests.txt").read_text().splitlines()
+          if phase == "candidate":
+              required += (logs / "candidate-required-tests.txt").read_text().splitlines()
+          required += ["testPassCostAt1100x700"]
+          expected_count = 35 if phase == "baseline" else 52
+          assert len(required) == len(set(required)) == expected_count
+          for name in required:
+              assert re.search(r"Test Case .*" + re.escape(name) + r".*started", data), "Never started " + name
+              assert re.search(r"Test Case .*" + re.escape(name) + r".*(passed|failed|skipped)", data), "Never completed " + name
+          assert re.search(r"Test Suite 'Selected tests' (passed|failed)", data), "No actual XCTest result"
+          summary = [line.strip() for line in data.splitlines() if re.search(r"Executed \d+ tests?, with ", line)]
+          (logs / (phase + "-summary.log")).write_text("\n".join(summary) + "\n")
+          controls = [line for line in data.splitlines() if line.startswith("METAL_CONTROL ")]
+          if not controls: print(phase + ": no Metal readout; native result is not verified")
+          (logs / (phase + "-controls.log")).write_text("\n".join(controls) + "\n")
+          assert summary, "No executed test summary"
+          assert re.match(r"Executed " + str(expected_count) + r" tests?, with ", summary[-1]), "Unexpected XCTest count: " + summary[-1]
+          print(phase + " actual test summary: " + summary[-1])
+          PY
+          }
+          verify_unchanged
+          test "$(git hash-object Sources/Loom3D/Renderer3D.swift)" = "$NATIVE_RENDERER_BLOB"
+          test "$(git hash-object Sources/Loom3D/TiltShift3D.swift)" = "$ORIGINAL_CONFIG_BLOB"
+          inject_control
+          git diff --exit-code
+          test "$(git status --porcelain --untracked-files=all)" = "?? $control_path"
+          run_tests
+          rm -- "$control_path"
+          git diff --exit-code
+          test -z "$(git status --porcelain --untracked-files=all)"
+          rm -rf -- "$upstream/.build"
+          test ! -e "$upstream/.build"
+          phase=candidate
+          git apply --check --whitespace=error-all "$patch"
+          git apply --whitespace=error-all "$patch"
+          git diff --check
+          test "$(hash256 Sources/Loom3D/Portable/TiltShiftRaster3D.swift)" = "$KERNEL_SHA"
+          verify_unchanged
+          inject_control
+          run_tests
+          rm -- "$control_path"
+          test "$(hash256 Sources/Loom3D/Portable/TiltShiftRaster3D.swift)" = "$KERNEL_SHA"
+          git apply --reverse --check "$patch"
+          cmp "$logs/baseline-compiler-normalization.diff" "$logs/candidate-compiler-normalization.diff"
+          diff_status=0
+          diff -u "$logs/baseline-controls.log" "$logs/candidate-controls.log" > "$logs/control-comparison.diff" || diff_status=$?
+          test "$diff_status" -le 1
+          printf 'Control output diff exit %s (0 equal, 1 differs)\nBaseline test exit %s\nCandidate test exit %s\n' "$diff_status" "$(cat "$logs/baseline-exit-status")" "$(cat "$logs/candidate-exit-status")" | tee "$logs/result.log"
+          python3 - "$logs" <<'PY'
+          import pathlib, re, sys
+          logs = pathlib.Path(sys.argv[1])
+          data = (logs / "candidate-native.log").read_text(errors="replace")
+          required = (logs / "common-required-tests.txt").read_text().splitlines()
+          required += (logs / "candidate-required-tests.txt").read_text().splitlines()
+          missing = [name for name in required if not re.search(r"Test Case .*" + re.escape(name) + r".*passed", data)]
+          assert not missing, "Candidate tests not passed: " + ", ".join(missing)
+          assert len(re.findall(r"^TiltShift CPU/Metal on ", data, re.M)) == 4, "No four actual Metal comparisons"
+          skips = [line for line in data.splitlines() if "Test Case " in line and "skipped" in line]
+          assert all("testPassCostAt1100x700" in line for line in skips), "Unexpected skipped test"
+          assert (logs / "candidate-exit-status").read_text().strip() == "0", "Candidate native run failed"
+          print("Actual native controls and all required TiltShift/ASCII tests passed under identical compiler-only diagnostic split")
+          PY
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        if: always()
+        with:
+          name: tilt-native-macos-b78e-normalized-controls
+          path: tilt-native-controls/
+          if-no-files-found: warn
