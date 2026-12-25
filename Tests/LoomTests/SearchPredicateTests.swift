@@ -195,7 +195,8 @@ final class SearchPredicateTests: XCTestCase {
         VStack {
             let a = filter(rows, r => matches(r.text, query) || matches(r.author, query))
             let b = filter(rows, r => query == "" || contains(r.text, query))
-            Text(count(a) + count(b))
+            let c = filter(rows, r => query == "" || contains(lower(r.text), query))
+            Text(count(a) + count(b) + count(c))
         }
         """)
         let rows = [
@@ -229,7 +230,42 @@ final class SearchPredicateTests: XCTestCase {
                 }
             }
         }
-        XCTAssertEqual(tested, 2)
+        XCTAssertEqual(tested, 3)
+    }
+
+    func testCachedPrefixAtExpressionStepLimit() throws {
+        for (predicate, columns, baseSteps, bytesPerCost) in [
+            ("matches(r.text, query) || matches(r.author, query)", 2, 28, 16),
+            ("query == \"\" || contains(lower(r.text), query)", 1, 10, 16),
+            ("query == \"\" || contains(r.text, query)", 1, 9, 32),
+        ] {
+            let document = try LoomCompiler.compile("""
+            state rows = []
+            state query = ""
+            func matches(text, q) = q == "" || contains(lower(text), q)
+            VStack {
+                let hits = filter(rows, r => \(predicate))
+                Text(count(hits))
+            }
+            """)
+            let index = try XCTUnwrap(document.exprs.firstIndex { if case .each(.filter, _, _)? = $0.code.last { true } else { false } })
+            let count = 4_000, limit = LoomRuntimeLimits.appExpressionSteps
+            let queryCost = ((limit - 2) / count - baseSteps) / (2 * columns)
+            let missedCellCostAtLimit = limit - 2 - count * (baseSteps + 2 * columns * queryCost)
+            let rows = Array(repeating: row(1, "a"), count: count - 1) + [row(2, String(repeating: "a", count: missedCellCostAtLimit * bytesPerCost))]
+            let atLimit = String(repeating: "x", count: queryCost * 32)
+            let overLimit = atLimit + String(repeating: "x", count: 32)
+            let shortWork = 2 + count * baseSteps + missedCellCostAtLimit
+            for queries in [[atLimit], ["x", atLimit, atLimit, overLimit, "x"]] {
+                var search = LoomSearch()
+                for q in queries {
+                    var work = 17
+                    let actual = search.eval(index, slots: [.list(rows), .string(q)], locals: .empty, program: document.exprs, work: &work)
+                    XCTAssertEqual(actual, q == overLimit ? nil : .list([]), predicate)
+                    XCTAssertEqual(work, 17 + (q == overLimit ? 0 : q == atLimit ? limit : shortWork), predicate)
+                }
+            }
+        }
     }
 
     private func makeRuntime(

@@ -317,65 +317,19 @@ struct LoomSearch {
             var candidates: [Int] = []
             var missedRows = 0
             var missedCostSum = 0
+            var prefixCandidates: [Int]? = nil
             if sameSource, unique, let prev = findPrefixCache(for: query), let prevCandidates = prev.candidates {
                 let baseMissedSteps = prev.missedRows * (rowSteps + fields.count * callCost) + prev.missedCostSum
                 if steps + baseMissedSteps <= LoomRuntimeLimits.appExpressionSteps {
                     steps += baseMissedSteps
                     missedRows = prev.missedRows
                     missedCostSum = prev.missedCostSum
-                    for row in prevCandidates {
-                        let item = items[row]
-                        steps += rowSteps
-                        let base = row * fields.count
-                        var rowRawHit = false
-                        var rowCostSum = 0
-                        for column in 0..<fields.count {
-                            let idx = base + column
-                            let folded: String
-                            let cost: Int
-                            let cellMask: UInt64
-                            if cellGenerations[idx] == generation {
-                                cost = costs[idx]
-                                cellMask = masks[idx]
-                                steps += callCost + cost
-                                guard steps <= LoomRuntimeLimits.appExpressionSteps else { return nil }
-                                rowCostSum += cost
-                                if (cellMask & queryMask) != queryMask { continue }
-                                folded = lowers[idx]
-                            } else {
-                                guard case let .record(record) = item,
-                                      case let .string(text) = fields[column].read(record),
-                                      let resolved = cellValue(text, at: idx, lowercased: true) else {
-                                    lastItems = []
-                                    return nil
-                                }
-                                folded = resolved.text
-                                cost = resolved.cost
-                                cellMask = resolved.mask
-                                steps += callCost + cost
-                                guard steps <= LoomRuntimeLimits.appExpressionSteps else { return nil }
-                                rowCostSum += cost
-                                if (cellMask & queryMask) != queryMask { continue }
-                            }
-                            let res = Self.matchUnique(folded, query, cellMask: cellMask, queryMask: queryMask, asciiQuery: asciiQuery)
-                            if res.rawHit { rowRawHit = true }
-                            if res.matched {
-                                hits.append(item)
-                                break
-                            }
-                        }
-                        if rowRawHit {
-                            candidates.append(row)
-                        } else {
-                            missedRows += 1
-                            missedCostSum += rowCostSum
-                        }
-                    }
-                    recordHistory(QueryCache(query: query, unique: true, hits: hits, totalSteps: steps - startSteps, candidates: candidates, missedRows: missedRows, missedCostSum: missedCostSum))
-                    return .list(hits)
+                    prefixCandidates = prevCandidates
                 }
             }
-            for (row, item) in items.enumerated() {
+            for offset in 0..<(prefixCandidates?.count ?? items.count) {
+                let row = prefixCandidates?[offset] ?? offset
+                let item = items[row]
                 steps += rowSteps
                 let base = row * fields.count
                 var rowRawHit = false
@@ -429,7 +383,7 @@ struct LoomSearch {
                     }
                 }
             }
-            allRecordsVerified = true
+            if prefixCandidates == nil { allRecordsVerified = true }
             recordHistory(QueryCache(query: query, unique: unique, hits: hits, totalSteps: steps - startSteps, candidates: unique ? candidates : nil, missedRows: missedRows, missedCostSum: missedCostSum))
             return .list(hits)
         }
@@ -464,60 +418,19 @@ struct LoomSearch {
             var candidates: [Int] = []
             var missedRows = 0
             var missedCostSum = 0
+            var prefixCandidates: [Int]? = nil
             if sameSource, unique, let prev = findPrefixCache(for: query), let prevCandidates = prev.candidates {
                 let baseMissedSteps = prev.missedRows * rowBaseSteps + prev.missedCostSum
                 if steps + baseMissedSteps <= LoomRuntimeLimits.appExpressionSteps {
                     steps += baseMissedSteps
                     missedRows = prev.missedRows
                     missedCostSum = prev.missedCostSum
-                    for row in prevCandidates {
-                        let item = items[row]
-                        let text: String
-                        let cost: Int
-                        let cellMask: UInt64
-                        if cellGenerations[row] == generation {
-                            cost = costs[row]
-                            cellMask = masks[row]
-                            steps += rowBaseSteps + cost
-                            guard steps <= LoomRuntimeLimits.appExpressionSteps else { return nil }
-                            if (cellMask & queryMask) != queryMask {
-                                missedRows += 1
-                                missedCostSum += cost
-                                continue
-                            }
-                            text = lowers[row]
-                        } else {
-                            guard case let .record(record) = item,
-                                  case let .string(raw) = field.read(record),
-                                  let resolved = cellValue(raw, at: row, lowercased: lowercased) else {
-                                lastItems = []
-                                return nil
-                            }
-                            text = resolved.text
-                            cost = resolved.cost
-                            cellMask = resolved.mask
-                            steps += rowBaseSteps + cost
-                            guard steps <= LoomRuntimeLimits.appExpressionSteps else { return nil }
-                            if (cellMask & queryMask) != queryMask {
-                                missedRows += 1
-                                missedCostSum += cost
-                                continue
-                            }
-                        }
-                        let res = Self.matchUnique(text, query, cellMask: cellMask, queryMask: queryMask, asciiQuery: asciiQuery)
-                        if res.rawHit {
-                            candidates.append(row)
-                        } else {
-                            missedRows += 1
-                            missedCostSum += cost
-                        }
-                        if res.matched { hits.append(item) }
-                    }
-                    recordHistory(QueryCache(query: query, unique: true, hits: hits, totalSteps: steps - startSteps, candidates: candidates, missedRows: missedRows, missedCostSum: missedCostSum))
-                    return .list(hits)
+                    prefixCandidates = prevCandidates
                 }
             }
-            for (row, item) in items.enumerated() {
+            for offset in 0..<(prefixCandidates?.count ?? items.count) {
+                let row = prefixCandidates?[offset] ?? offset
+                let item = items[row]
                 let text: String
                 let cost: Int
                 let cellMask: UInt64
