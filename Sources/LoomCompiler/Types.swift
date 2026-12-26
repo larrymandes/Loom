@@ -275,31 +275,14 @@ extension Codegen {
         default: break
         }
         if let shape = declaration(expected) {
-            switch (shape, expression) {
-            case let (.record(fields), .record(values)):
-                work.add(fields.count)
-                var found = Set<String>()
-                for (name, expr) in values {
-                    guard found.insert(name).inserted else { throw error("duplicate field \(name) on \(expected)", loc) }
-                    guard let type = fields[name] else { throw error("unknown field \(name) on \(expected)", loc) }
-                    try requireType(expr, type, scope: scope, loc: loc, depth: depth + 1)
-                }
-                if found.count != fields.count {
-                    let missing = fields.lazy.filter { name, fieldType in
-                        if case .optional = fieldType { return false }
-                        return !found.contains(name)
-                    }.map(\.key).min()
-                    if let missing { throw error("missing field \(missing) on \(expected)", loc) }
-                }
-                return
-            case let (.record(fields), .call(name, arguments, _)) where mergesRecords(name, scope):
+            func checkRecord(_ fields: [String: LoomType], _ arguments: some Sequence<ExprAST>, allowRepeats: Bool) throws {
                 var found = Set<String>()
                 var allLiterals = true
                 work.add(fields.count)
                 for argument in arguments {
                     if case let .record(values) = argument {
                         for (name, expr) in values {
-                            found.insert(name)
+                            guard found.insert(name).inserted || allowRepeats else { throw error("duplicate field \(name) on \(expected)", loc) }
                             guard let type = fields[name] else { throw error("unknown field \(name) on \(expected)", loc) }
                             try requireType(expr, type, scope: scope, loc: loc, depth: depth + 1)
                         }
@@ -318,7 +301,12 @@ extension Codegen {
                     }.map(\.key).min()
                     if let missing { throw error("missing field \(missing) on \(expected)", loc) }
                 }
-                return
+            }
+            switch (shape, expression) {
+            case let (.record(fields), .record):
+                return try checkRecord(fields, CollectionOfOne(expression), allowRepeats: false)
+            case let (.record(fields), .call(name, arguments, _)) where mergesRecords(name, scope):
+                return try checkRecord(fields, arguments, allowRepeats: true)
             case let (.enumeration(cases), .enumCase(name, _)):
                 if name == TypeCompletion.marker, case let .named(type) = expected, let declared = file.types[type] {
                     throw TypeCompletion(fields: declared.bareCases.map { ($0, "\(expected)") }, isEnum: true)

@@ -129,6 +129,9 @@ final class CompilerDiagnosticsTests: XCTestCase {
         state u: User = [...["name": "Ada"], "age": 36]
         Text("\\(u.age)")
         """))
+        func source(_ value: String) -> String { "type User { name: string, age: int }\nstate base: User = [\"name\": \"Ada\", \"age\": 36]\nstate u: User = [\"name\": \"Ada\", \"age\": 36]\non update() { u = \(value) }\nText(\"\")" }
+        XCTAssertNil(compileError(source(#"[...base, "name": "Grace"]"#)))
+        XCTAssertEqual(compileError(source(#"[...["name": 1, "age": 36], "name": "Grace"]"#))?.message, "expected string, got int")
     }
 
     func testTypedDictionarySpreadChecksEntriesAndAcceptsALeadingLiteral() {
