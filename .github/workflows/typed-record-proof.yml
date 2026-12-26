@@ -1,0 +1,232 @@
+name: Typed record supplemental compiler verification
+on:
+  push:
+    branches: [ci-typed-record-proof]
+    paths: ['.github/workflows/typed-record-proof.yml']
+permissions: {}
+concurrency:
+  group: typed-record-supplemental-proof
+  cancel-in-progress: false
+env:
+  BASE: fa2fbbfa4f9050aa49932b25e22dfdbc7136723d
+  SOURCE: 72b2805862a0e69240e764aa132073b427cc8f68
+  TREE: 8b52ba8c964c213d81a0b618cbcb031ff1e6edc5
+  SWIFT_DETERMINISTIC_HASHING: '1'
+  GIT_TERMINAL_PROMPT: '0'
+jobs:
+  bench:
+    if: ${{ github.repository == 'larrymandes/Loom' && github.ref == 'refs/heads/ci-typed-record-proof' && github.event.repository.private == false && toJSON(github.event.repository.private) == 'false' }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 120
+    steps:
+      - name: Install standard benchmark dependencies
+        shell: bash
+        run: |
+          set -euo pipefail
+          sudo apt-get update
+          sudo apt-get install -y valgrind zlib1g-dev
+          curl --fail --silent --show-error --location --compressed https://www.swift.org/keys/all-keys.asc | gpg --batch --import -
+      - uses: swift-actions/setup-swift@364295d9c23900ce04d4e5cc708387921b4e50f9
+        with:
+          swift-version: '6.2.3'
+      - name: Anonymous exact detached source worktrees
+        shell: bash
+        run: |
+          set -euo pipefail
+          swift --version | tee "$RUNNER_TEMP/typed-swift-version.txt"
+          grep -Eq '^Swift version 6\.2\.3([ (]|$)' "$RUNNER_TEMP/typed-swift-version.txt"
+          valgrind --version
+          root="$RUNNER_TEMP/typed-record-bench"
+          mkdir -p "$root"
+          git init --quiet "$root/repo"
+          git -C "$root/repo" -c credential.helper= -c http.extraHeader= fetch --depth 2 https://github.com/larrymandes/Loom.git "$SOURCE"
+          [[ $(git -C "$root/repo" rev-parse FETCH_HEAD) == "$SOURCE" ]]
+          [[ $(git -C "$root/repo" rev-parse FETCH_HEAD^) == "$BASE" ]]
+          [[ $(git -C "$root/repo" rev-parse FETCH_HEAD^{tree}) == "$TREE" ]]
+          git -C "$root/repo" worktree add --detach "$root/record-A" "$BASE"
+          git -C "$root/repo" worktree add --detach "$root/record-B" "$SOURCE"
+          [[ $(git -C "$root/record-A" rev-parse HEAD) == "$BASE" ]]
+          [[ $(git -C "$root/record-B" rev-parse HEAD) == "$SOURCE" ]]
+          expected=$(printf '%s\n' Sources/LoomCompiler/Types.swift Tests/LoomTests/CompilerDiagnosticsTests.swift | LC_ALL=C sort)
+          actual=$(git -C "$root/repo" diff --name-only "$BASE" "$SOURCE" | LC_ALL=C sort)
+          [[ "$actual" == "$expected" ]]
+          [[ $(git -C "$root/record-B" rev-parse HEAD:Sources/LoomCompiler/Types.swift) == 6d36dcd79b8b696777f5ec7a5ce70f6de4376c36 ]]
+          [[ $(git -C "$root/record-B" rev-parse HEAD:Tests/LoomTests/CompilerDiagnosticsTests.swift) == cc8ef546a65716d6c6c62c75bde94595658af3b5 ]]
+          for side in A B; do
+            git -C "$root/record-$side" diff --exit-code HEAD
+            git -C "$root/record-$side" log -1 --format='%H %T %P'
+          done
+          printf 'BENCH_ROOT=%s\n' "$root" >> "$GITHUB_ENV"
+      - name: Release build and exact fixture generation
+        shell: bash
+        run: |
+          set -euo pipefail
+          for side in A B; do
+            swift build -c release --package-path "$BENCH_ROOT/record-$side/Benchmarks/LoomCheckBench"
+          done
+          python3 - <<'PY'
+          import os
+          from pathlib import Path
+          root=Path(os.environ['BENCH_ROOT'])
+          keys=[f'f{i}' for i in range(12)]
+          decl='type Entry { '+', '.join(k+(': int?' if i==11 else ': int') for i,k in enumerate(keys))+' }'
+          def fields(lo,hi,n): return ', '.join(f'"{keys[i]}": {n+i}' for i in range(lo,hi))
+          init='['+fields(0,12,0)+']'
+          for kind in ('direct','spread'):
+              lines=[decl,'state target: Entry = '+init]
+              if kind=='spread': lines.append('state base: Entry = '+init)
+              for n in range(128):
+                  if kind=='direct': value='['+fields(0,11+n%2,n)+']'
+                  elif n%2: value='[...base, '+fields(0,2,n)+']'
+                  else: value='[...['+fields(0,6,n)+'], '+fields(6,11,n)+']'
+                  lines.append(f'on bench{n}() {{ target = {value} }}')
+              lines.append(r'Text("\(target.f0)")')
+              (root/f'typed-{kind}.loom').write_bytes(('\n'.join(lines)+'\n').encode())
+          PY
+          sha256sum "$BENCH_ROOT"/typed-*.loom
+      - name: Same-runner ABBA instruction comparison
+        shell: bash
+        run: |
+          set -euo pipefail
+          ulimit -n 1024
+          root="$BENCH_ROOT"
+          cd "$root"
+          metrics="$root/metrics.tsv"
+          : > "$metrics"
+          for side in A B; do
+            repo="$root/record-$side"
+            bin=$(swift build -c release --package-path "$repo/Benchmarks/LoomCheckBench" --show-bin-path)/loom-check-bench
+            [[ -x "$bin" ]]
+            for kind in direct spread; do
+              for mode in compile check; do
+                "$bin" "$mode" "$root/typed-$kind.loom" | tee "$root/plain-$side-$kind-$mode"
+                grep -Eq '^1 documents, [0-9]+ warnings$' "$root/plain-$side-$kind-$mode"
+              done
+            done
+          done
+          for kind in direct spread; do
+            for mode in compile check; do
+              cmp "$root/plain-A-$kind-$mode" "$root/plain-B-$kind-$mode"
+            done
+          done
+          trial=0
+          for side in A B B A; do
+            trial=$((trial+1))
+            repo="$root/record-$side"
+            bin=$(swift build -c release --package-path "$repo/Benchmarks/LoomCheckBench" --show-bin-path)/loom-check-bench
+            (cd "$repo" && bash Benchmarks/LoomCheckBench/run.sh) | tee "$root/official-$trial"
+            [[ $(grep -Ec '^(compile|check) [1-9][0-9]* instructions$' "$root/official-$trial") == 2 ]]
+            for mode in compile check; do
+              count=$(awk -v m="$mode" '$1==m && $2~/^[1-9][0-9]*$/ && $3=="instructions" {print $2; n++} END {if(n!=1)exit 1}' "$root/official-$trial")
+              printf '%s\t%s\tofficial\t%s\t%s\n' "$trial" "$side" "$mode" "$count" >> "$metrics"
+            done
+            for kind in direct spread; do
+              for mode in compile check; do
+                cg="$root/callgrind-$trial-$kind-$mode"
+                valgrind --tool=callgrind --callgrind-out-file="$cg" "$bin" "$mode" "$root/typed-$kind.loom" >"$root/actual-$trial-$kind-$mode" 2>"$root/valgrind-$trial-$kind-$mode"
+                cmp "$root/actual-$trial-$kind-$mode" "$root/plain-$side-$kind-$mode"
+                count=$(awk '/^summary: [0-9]+$/ {print $2; n++} END {if(n!=1) exit 1}' "$cg")
+                [[ "$count" =~ ^[1-9][0-9]*$ ]]
+                printf '%s\t%s\t%s\t%s\t%s\n' "$trial" "$side" "$kind" "$mode" "$count" >> "$metrics"
+              done
+            done
+          done
+          cat "$metrics"
+          python3 - <<'PY'
+          import os
+          from pathlib import Path
+          p=Path(os.environ['BENCH_ROOT'])/'metrics.tsv'
+          rows=[line.split('\t') for line in p.read_text().splitlines()]
+          assert len(rows)==24
+          modes={(k,m) for k in ('official','direct','spread') for m in ('compile','check')}
+          by={}
+          for t,s,k,m,n in rows:
+              assert (k,m) in modes and s=='ABBA'[int(t)-1] and int(n)>0
+              key=(int(t),k,m); assert key not in by; by[key]=int(n)
+          bad=[]
+          for k,m in sorted(modes):
+              a=[by[(i,k,m)] for i in (1,4)]; b=[by[(i,k,m)] for i in (2,3)]
+              print(f'{k} {m}: A={a} B={b} candidate_max/base_min={max(b)/min(a):.8f}')
+              if max(b)>min(a): bad.append((k,m,a,b))
+          assert not bad, f'HOLD: instruction increase or overlapping measurement ranges {bad}'
+          print('All six modes met the conservative same-runner instruction-count gate.')
+          PY
+          for side in A B; do git -C "$root/record-$side" diff --exit-code HEAD; done
+  mac-compiler-diagnostics:
+    if: ${{ github.repository == 'larrymandes/Loom' && github.ref == 'refs/heads/ci-typed-record-proof' && github.event.repository.private == false && toJSON(github.event.repository.private) == 'false' }}
+    runs-on: macos-latest
+    timeout-minutes: 40
+    steps:
+      - name: Select Xcode 26.2 for matching SDK and XCTest
+        run: sudo xcode-select --switch /Applications/Xcode_26.2.app
+      - uses: swift-actions/setup-swift@364295d9c23900ce04d4e5cc708387921b4e50f9
+        with:
+          swift-version: '6.2.3'
+      - name: Unaltered compiler diagnostics consumer suite (supplemental, not full CI)
+        shell: bash
+        run: |
+          set -euo pipefail
+          test "$(uname -s)" = Darwin
+          xcodebuild -version
+          swift --version | tee "$RUNNER_TEMP/typed-mac-swift-version.txt"
+          grep -F 'Apple Swift version 6.2.3' "$RUNNER_TEMP/typed-mac-swift-version.txt"
+          export LOOM_CHECKOUT="$RUNNER_TEMP/typed-mac-source"
+          git init --quiet "$LOOM_CHECKOUT"
+          git -C "$LOOM_CHECKOUT" -c credential.helper= -c http.extraHeader= fetch --depth 2 https://github.com/larrymandes/Loom.git "$SOURCE"
+          git -C "$LOOM_CHECKOUT" checkout --detach FETCH_HEAD
+          cd "$LOOM_CHECKOUT"
+          test "$(git rev-parse HEAD)" = "$SOURCE"
+          test "$(git rev-parse HEAD^)" = "$BASE"
+          test "$(git rev-parse 'HEAD^{tree}')" = "$TREE"
+          test "$(git rev-parse HEAD:Package.swift)" = 9ac2a740c5ef33464beb5fb6c4c0a5a79fbbcb05
+          test "$(git hash-object Sources/LoomCompiler/Types.swift)" = 6d36dcd79b8b696777f5ec7a5ce70f6de4376c36
+          test "$(git hash-object .github/workflows/xplat.yml)" = d5499cfb59236028fa30242c036073473bd6e6e8
+          unset LOOM_PORTABLE LOOM_BENCH SWIFT_DETERMINISTIC_HASHING
+          check="$(mktemp -d "$RUNNER_TEMP/compiler-diagnostics.XXXXXX")"
+          src="$check/Tests/CompilerChecks"
+          mkdir -p "$src"
+          cp Tests/LoomTests/CompilerDiagnosticsTests.swift Tests/LoomTests/TestSupport.swift "$src/"
+          test "$(git hash-object "$src/CompilerDiagnosticsTests.swift")" = cc8ef546a65716d6c6c62c75bde94595658af3b5
+          test "$(git hash-object "$src/TestSupport.swift")" = 252be4c2a87ab8272cb4650ecb05d9cf2fe6fd0c
+          cmp Tests/LoomTests/CompilerDiagnosticsTests.swift "$src/CompilerDiagnosticsTests.swift"
+          cmp Tests/LoomTests/TestSupport.swift "$src/TestSupport.swift"
+          cat > "$check/Package.swift" <<'SWIFT'
+          // swift-tools-version:5.9
+          import PackageDescription
+          import Foundation
+          let package = Package(
+              name: "CompilerDiagnosticsConsumer",
+              platforms: [.macOS(.v10_13)],
+              dependencies: [.package(name: "Loom", path: ProcessInfo.processInfo.environment["LOOM_CHECKOUT"]!)],
+              targets: [.testTarget(name: "CompilerChecks", dependencies: [
+                  .product(name: "LoomCompiler", package: "Loom"),
+                  .product(name: "LoomCore", package: "Loom"),
+                  .product(name: "LoomGeometry", package: "Loom")
+              ])]
+          )
+          SWIFT
+          swift test --package-path "$check" -c debug -Xswiftc -Xfrontend -Xswiftc -disable-round-trip-debug-types 2>&1 | tee "$check/native.log"
+          python3 - "$src/CompilerDiagnosticsTests.swift" "$check/native.log" <<'PY'
+          import collections, pathlib, re, sys
+          source, log = map(lambda p: pathlib.Path(p).read_text(), sys.argv[1:])
+          expected = collections.Counter(re.findall(r'^\s*func\s+(test\w+)\s*\(', source, re.M))
+          assert len(expected) == sum(expected.values()) == 56
+          assert expected['testTypedRecordSpreadChecksMissingRequiredFieldsForLiteralSegments'] == 1
+          raw=re.findall(r"^\s*Test Case '([^']+)' (started|passed|failed|skipped)\b",log,re.M)
+          events=[]
+          for n,s in raw:
+              objc=re.fullmatch(r'-\[(?:\w+\.)?CompilerDiagnosticsTests (test\w+)\]',n)
+              dots=re.fullmatch(r'(?:\w+\.)?CompilerDiagnosticsTests\.(test\w+)',n)
+              assert objc or dots,n
+              events.append(((objc or dots).group(1),s))
+          starts=collections.Counter(n for n,s in events if s=='started')
+          passes=collections.Counter(n for n,s in events if s=='passed')
+          assert not [(n,s) for n,s in events if s in ('failed','skipped')],events
+          assert starts==expected,(expected-starts,starts-expected)
+          assert passes==expected,(expected-passes,passes-expected)
+          assert re.search(r'Executed 56 tests, with 0 failures \(0 unexpected\)',log),'Missing native XCTest summary'
+          print('SUPPLEMENTAL NATIVE MAC: 56/56 exact CompilerDiagnosticsTests cases passed once; no test altered or omitted.')
+          PY
+          cmp Tests/LoomTests/CompilerDiagnosticsTests.swift "$src/CompilerDiagnosticsTests.swift"
+          cmp Tests/LoomTests/TestSupport.swift "$src/TestSupport.swift"
+          test -z "$(git status --porcelain --untracked-files=no)"
