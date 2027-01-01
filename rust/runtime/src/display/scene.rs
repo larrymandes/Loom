@@ -5604,6 +5604,28 @@ impl PageLayout {
         Some((container, self.cube_side(container, e)?))
     }
 
+    /// The side from the most recent draw, including its independent turn and fade clocks.
+    /// Slot matrices act on root coordinates; the drawing command pivots around the side's center.
+    pub fn mounted_cube_side(&self, container: u32, side: usize, e: u32, bounds: Frame) -> (Frame, Option<Matrix>, f64) {
+        let rest = self.layer(e, self.layout.tree.n(e).frame);
+        let shown = self.movers.shown(e).map_or(rest, |shown| shown.frame);
+        let local = self.layer(e, self.projected_frame(e));
+        let placed = Frame {
+            x: bounds.x + shown.x - local.x, y: bounds.y + shown.y - local.y,
+            width: (bounds.width + shown.width - local.width).max(0.), height: (bounds.height + shown.height - local.height).max(0.),
+        };
+        let Some(face) = self.cube_face(container, side, e, shown) else { return (placed, None, 0.) };
+        let layer = self.layer(e, placed);
+        let anchor = [layer.x + layer.width * 0.5, layer.y + layer.height * 0.5];
+        let around = |m: Matrix, [x, y]: [f64; 2]| m.translated(-x, -y, 0.).concat(Matrix::IDENTITY.translated(x, y, 0.));
+        let plane = face.matrix.map(|m| around(m, anchor));
+        let effects = self.effects.get(&e).map(Arc::as_ref);
+        let look = self.tilt_look(e, effects, [layer.width, layer.height], self.layout.scale.max(1.));
+        if look.as_ref().is_some_and(|look| !look.is_visible) { return (placed, None, 0.); }
+        let pose = look.and_then(|look| look.matrix).map(|m| around(m, self.pivot(e, layer)));
+        (placed, pose.map(|m| m.concat(plane.unwrap_or(Matrix::IDENTITY))).or(plane), face.opacity)
+    }
+
     pub(crate) fn resting_cube_side(&self, e: u32) -> Option<Option<Matrix>> {
         let tree = &self.layout.tree;
         let (container, index) = self.cube_container(e)?;

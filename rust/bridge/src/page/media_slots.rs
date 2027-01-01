@@ -29,6 +29,7 @@ struct Ancestry {
     shift: [f64; 2],
     offset_shift: [f64; 2],
     offset_by_host: [f64; 2],
+    leaf_offset: [f64; 2],
     scrolls: Vec<u32>,
     clips: Vec<Clip>,
     rounding: Option<(Value, f64)>,
@@ -402,6 +403,7 @@ fn ancestry_within(page: &Snapshot<'_, '_>, at: usize, controls: bool, presented
             found.scales |= page.layout.is_scaling(e);
             let mut moved = if found.tracks.last() == Some(&(i as u32)) { [0.; 2] } else { page.layout.moving_offset_delta(e) };
             if moves_in_host { found.offset_by_host = std::mem::take(&mut moved); }
+            if i == at { found.leaf_offset = moved; }
             found.offset_shift = [found.offset_shift[0] + moved[0], found.offset_shift[1] + moved[1]];
             let flown = if (controls || i != at) && !moves_in_host { page.layout.matched_offset_delta(e) } else { [0.; 2] };
             let swiped = [page.layout.row_offset(e), 0.];
@@ -567,7 +569,7 @@ pub(super) struct Changes {
     scratch: Vec<u8>,
     keys: std::collections::HashMap<u64, Key>,
     mark: Option<ScrollMark>,
-    asked: (Vec<i64>, std::collections::HashSet<u64>, [bool; 2]),
+    asked: (Vec<i64>, std::collections::HashSet<u64>, [bool; 3]),
     order: Vec<(u32, Spot)>,
 }
 
@@ -724,13 +726,13 @@ impl Changes {
     #[cfg(test)]
     pub(super) fn all(&self) -> Vec<(u64, Vec<u8>)> { self.records.iter().map(|(id, record)| (*id, record.clone())).collect() }
 
-    pub(super) fn write(&mut self, page: &mut Page<'_>, now: f64, kinds: &[Input<'_>], since: u64, controls: bool, presented: &[Input<'_>], shields: bool, still: &[Input<'_>], mode: &str, mut hosted_views: Option<(&mut HostedViews, u64)>, w: &mut Writer) -> Option<()> {
+    pub(super) fn write(&mut self, page: &mut Page<'_>, now: f64, kinds: &[Input<'_>], since: u64, controls: bool, presented: &[Input<'_>], shields: bool, still: &[Input<'_>], drawn_faces: bool, mode: &str, mut hosted_views: Option<(&mut HostedViews, u64)>, w: &mut Writer) -> Option<()> {
         let moves = mode == "mediaUpdates";
         let apart = mode == "movingMedia";
         let still: std::collections::HashSet<_> = still.iter().filter_map(|id| if let Input::Int(id) = id { Some(*id as u64) } else { None }).collect();
         let reset = since != self.cursor;
         let follows = !controls && !apart && !shields && presented.is_empty();
-        let asked = (kinds.iter().filter_map(|kind| if let Input::Int(kind) = kind { Some(*kind) } else { None }).collect(), still, [controls, shields]);
+        let asked = (kinds.iter().filter_map(|kind| if let Input::Int(kind) = kind { Some(*kind) } else { None }).collect(), still, [controls, shields, drawn_faces]);
         let distance = self.mark.as_ref().filter(|_| !reset && !apart && self.asked == asked).and_then(|mark| page.snapshot().ok()?.scrolled_since(mark));
         self.asked = asked;
         let mut spots = std::mem::take(&mut self.order);
@@ -792,7 +794,7 @@ impl Changes {
             RECORDS.set(RECORDS.get() + 1);
             scratch.0.clear();
             scratch.count(rank)?;
-            let Placed { frame, spot } = record(page, now, at, controls, apart, self.asked.1.contains(&id), scroll, hosted_views.as_mut().map(|(all, source)| (&mut **all, *source, !self.records.contains_key(&id))), presented, &mut self.reads, Some(&mut self.playback), &mut scratch)?;
+            let Placed { frame, spot } = record(page, now, at, controls, apart, drawn_faces, self.asked.1.contains(&id), scroll, hosted_views.as_mut().map(|(all, source)| (&mut **all, *source, !self.records.contains_key(&id))), presented, &mut self.reads, Some(&mut self.playback), &mut scratch)?;
             let rode = self.records.get_mut(&id).filter(|_| !reset).and_then(|before| rode(before, &scratch.0, &spot, w));
             ridden += u32::from(rode.is_some());
             let spot = if follows { spot } else { Spot::Changes };
@@ -876,7 +878,7 @@ pub(super) fn write(page: &mut Page<'_>, now: f64, kinds: &[Input<'_>], w: &mut 
     let order = ordered(page, kinds, false, false)?;
     w.count(order.len())?;
     let mut reads = Reads::new();
-    for at in order { record(page, now, at, false, false, false, None, None, &[], &mut reads, None, w)?; }
+    for at in order { record(page, now, at, false, false, false, false, None, None, &[], &mut reads, None, w)?; }
     Some(())
 }
 
@@ -1168,7 +1170,7 @@ fn rounded(values: &Values<'_>, (corners, radius): (Value, f64), frame: &Frame) 
     (loom_render::border::fitted_corners(*frame, radii, 0., false), is_continuous)
 }
 
-fn record(page: &mut Page<'_>, now: f64, at: u32, controls: bool, apart: bool, still: bool, scroll: Option<u32>, mut hosted_views: Option<(&mut HostedViews, u64, bool)>, presented: &[Input<'_>], reads: &mut Reads, playback: Option<&mut PlaybackPace>, w: &mut Writer) -> Option<Placed> {
+fn record(page: &mut Page<'_>, now: f64, at: u32, controls: bool, apart: bool, drawn_faces: bool, still: bool, scroll: Option<u32>, mut hosted_views: Option<(&mut HostedViews, u64, bool)>, presented: &[Input<'_>], reads: &mut Reads, playback: Option<&mut PlaybackPace>, w: &mut Writer) -> Option<Placed> {
     let at = at as usize;
     let item = page.snapshot().ok()?.session.instances().get(at)?;
     let id = item.identity.0;
@@ -1192,7 +1194,7 @@ fn record(page: &mut Page<'_>, now: f64, at: u32, controls: bool, apart: bool, s
     }
     let layout = page.snapshot().ok()?.layout;
     let cube = if is_media && !found.raised && found.scrolls.is_empty() {
-        layout.cube_container(layout.element(at)?).and_then(|(container, side)| Some((layout.instance(container)?, side)))
+        layout.cube_container(layout.element(at)?).and_then(|(container, side)| Some((layout.instance(container)?, side, container)))
     } else {
         None
     };
@@ -1201,15 +1203,25 @@ fn record(page: &mut Page<'_>, now: f64, at: u32, controls: bool, apart: bool, s
             layout.element(index as usize).is_some_and(|element| layout.slot_track(element, now).is_some())
         });
     let cube = match cube {
-        Some((owner, side)) => Some((owner, side, page.unposed_frame(owner).ok()?)),
+        Some((owner, side, container)) => Some((owner, side, container, page.unposed_frame(owner).ok()?)),
         None => None,
     };
     let is_flat = found.path_scale.is_none() && cube.is_none();
-    let projects = !found.matrices.is_empty() || found.tilts || found.turns || ordinary
+    let shown_cube = cube.filter(|_| drawn_faces);
+    if shown_cube.is_some() && found.leaf_offset != [0.; 2] {
+        // The cube has already replaced the leaf turn. Other shifts (including its ancestors') still apply.
+        let [dx, dy] = found.leaf_offset;
+        let omit = |p: &mut [f64; 2]| { p[0] -= dx; p[1] -= dy; };
+        omit(&mut found.shift);
+        omit(&mut found.offset_shift);
+        for clip in &mut found.clips { omit(&mut clip.inside); omit(&mut clip.offset_inside); }
+        if let Some(host) = &mut found.host { omit(&mut host.inside); }
+    }
+    let projects = shown_cube.is_some() || !found.matrices.is_empty() || found.tilts || found.turns || ordinary
         || found.moves && is_flat && found.media_scale.is_some_and(|scale| scale < 1e-6);
-    let has_projection = projects && (!still || found.turns || found.window || !found.matrices.is_empty());
+    let has_projection = projects && (shown_cube.is_some() || !still || found.turns || found.window || !found.matrices.is_empty());
     let moves = found.moves && !still;
-    found.unsupported |= found.turns && !is_flat;
+    found.unsupported |= found.turns && !is_flat && shown_cube.is_none();
     let local = found.host.as_ref().filter(|_| !has_projection && cube.is_none() && found.path_scale.is_none()).map(|host| host.owner);
     let inspect = |page: &mut Page<'_>, index| {
         if has_projection || cube.is_some() && index == at as u32 { page.unposed_frame(index).ok() }
@@ -1227,6 +1239,14 @@ fn record(page: &mut Page<'_>, now: f64, at: u32, controls: bool, apart: bool, s
     let mut frame = inspect(page, at as u32)?;
     let layout = page.snapshot().ok()?.layout;
     let element = layout.element(at)?;
+    // Unsupported effects of an ancestor don't make the cube's own presented side unknown.
+    // Back-facing slots stay mounted (including their player) with zero face opacity.
+    let face = shown_cube.map(|(_, side, container, _)| {
+        let (placed, pose, opacity) = layout.mounted_cube_side(container, side, element, frame);
+        frame = placed;
+        found.own = [opacity; 2];
+        pose
+    });
     let pad = layout.insets(element);
     let lift = layout.lifted_offset(element);
     let path_scale = found.path_scale.filter(|_| !has_projection).unwrap_or(1.);
@@ -1275,7 +1295,7 @@ fn record(page: &mut Page<'_>, now: f64, at: u32, controls: bool, apart: bool, s
         hosted_views.keep(id, view, page.snapshot().ok()?.layout, now);
     }
     let center = [frame.x + frame.width * 0.5, frame.y + frame.height * 0.5];
-    let (mut transform, mut matrix) = (None, None);
+    let (mut transform, mut matrix) = (None, face.flatten());
     if moves && !found.unsupported && !has_projection {
         let t = motion(page, &found, 0, [0.; 2])?;
         let pose = drawable(Matrix::affine(Flat([t.a, t.b, t.c, t.d, t.tx, t.ty])), center);
@@ -1285,7 +1305,7 @@ fn record(page: &mut Page<'_>, now: f64, at: u32, controls: bool, apart: bool, s
     let mut window = None;
     let mut tracks = Vec::new();
     let mut poses = Vec::new();
-    if projects && !found.unsupported {
+    if projects && (!found.unsupported || face.is_some()) {
         let mut total = Matrix::IDENTITY;
         let mut chain = Vec::with_capacity(found.ancestors.len());
         for (&index, &level) in found.ancestors.iter().zip(&found.levels) {
@@ -1293,7 +1313,11 @@ fn record(page: &mut Page<'_>, now: f64, at: u32, controls: bool, apart: bool, s
             let layout = page.snapshot().ok()?.layout;
             let element = layout.element(index as usize)?;
             let (required, keyed) = (found.matrices.contains(&index), found.tracks.contains(&index));
-            let Some((own, visible)) = layout.mounted_pose(element, bounds, required, keyed || apart, None) else {
+            let (own, visible) = if let Some(pose) = face.filter(|_| index == at as u32) {
+                (pose, true)
+            } else if let Some(placed) = layout.mounted_pose(element, bounds, required, keyed || apart, None) {
+                placed
+            } else {
                 found.unsupported = true;
                 break;
             };
@@ -1321,8 +1345,9 @@ fn record(page: &mut Page<'_>, now: f64, at: u32, controls: bool, apart: bool, s
             (*rect, *bounds, *own) = (frame, frame, Matrix::IDENTITY);
         }
         if still { tracks.retain(|track| track.kind == 9); }
-        if !still && !found.unsupported && total != Matrix::IDENTITY {
-            matrix = Some(drawable(total, center));
+        let composed_cube = face.is_some() && chain.len() == found.ancestors.len();
+        if composed_cube || !still && !found.unsupported {
+            matrix = (total != Matrix::IDENTITY).then(|| drawable(total, center));
         }
     }
     if !controls && !still && !found.unsupported {
@@ -1349,7 +1374,7 @@ fn record(page: &mut Page<'_>, now: f64, at: u32, controls: bool, apart: bool, s
         let inner = found.ancestors.iter().position(|&at| at == clip.owner).unwrap_or(0);
         let part = if !controls || !found.ancestors[..inner].iter().any(|at| found.tracks.contains(at) || has_projection) { None }
             else if transform.is_some() { Some(motion(page, &found, inner, clip.offset_inside)?) }
-            else if matrix.is_some() { flat(poses[inner..].iter().fold(Matrix::IDENTITY, |all, own| all.concat(*own))) }
+            else if matrix.is_some() { poses.get(inner..).and_then(|outer| flat(outer.iter().fold(Matrix::IDENTITY, |all, own| all.concat(*own)))) }
             else { None };
         let whole = transform.or(matrix).and_then(flat).and_then(Affine::inverse);
         if let (Some(part), Some(back)) = (part, whole) { *rect = part.then(back).bounds(*rect); }
@@ -1461,7 +1486,7 @@ fn record(page: &mut Page<'_>, now: f64, at: u32, controls: bool, apart: bool, s
     host::append_slot(session, at as u32, found.restriction, longest.map(|longest| (longest, handed_motion)), &mut w.0)?;
     let size = u32::try_from(w.0.len() - start).ok()?;
     w.0[start - 4..start].copy_from_slice(&size.to_le_bytes());
-    if let Some((owner, side, bounds)) = cube {
+    if let Some((owner, side, _, bounds)) = cube {
         let parent = session.instances().get(owner as usize)?;
         let props = parent.properties.slice(session.properties())?;
         let state = props.iter().rev().find(|p| p.key == 183)?.value;
@@ -3076,11 +3101,11 @@ fn a_failed_answer_leaves_no_hosted_view_behind() {
     let live = guard.as_mut().unwrap();
     let mut changes = Changes::default();
     let kinds = [Input::Int(Kind::Media as i64)];
-    let mut ask = |w: &mut Writer| changes.write(&mut live.page, 0.5, &kinds, 0, false, &[], false, &[], "movingMedia", None, w);
+    let mut ask = |w: &mut Writer| changes.write(&mut live.page, 0.5, &kinds, 0, false, &[], false, &[], false, "movingMedia", None, w);
     let mut whole = Writer(Vec::new());
     ask(&mut whole).unwrap();
     let mut changes = Changes::default();
-    let mut ask = |w: &mut Writer| changes.write(&mut live.page, 0.5, &kinds, 0, false, &[], false, &[], "movingMedia", None, w);
+    let mut ask = |w: &mut Writer| changes.write(&mut live.page, 0.5, &kinds, 0, false, &[], false, &[], false, "movingMedia", None, w);
     assert!(ask(&mut Writer(vec![0; (32 << 20) - whole.0.len() + 1])).is_none());
     let mut again = Writer(Vec::new());
     ask(&mut again).unwrap();
@@ -4296,3 +4321,6 @@ fn a_hosted_view_keeps_step_with_a_scale_that_changes_smoothly() {
         assert!(crate::free(id));
     }
 }
+
+#[cfg(test)]
+mod cube_tests;
